@@ -22,9 +22,10 @@ SLUG_PREFIX = [
     (re.compile(r"^step-(\d+[a-z]?)-"), lambda m: f"Step {m[1]} · "),
     (re.compile(r"^capstone-(\d+)-"), lambda m: f"Capstone {m[1]} · "),
     (re.compile(r"^bridge-"), lambda _: "Bridge · "),
+    (re.compile(r"^case-study-(\d+)-"), lambda m: f"Case study {m[1]} · "),
 ]
-TITLED_LABEL = re.compile(r"^(Chapter|Step|Capstone|Bridge|Deep dive)\b", re.I)
-SHORT_LABEL = re.compile(r"^(Chapter|Step|Capstone) (\d+[a-z]?)$")
+TITLED_LABEL = re.compile(r"^(Chapter|Step|Capstone|Bridge|Case study|Deep dive)\b", re.I)
+SHORT_LABEL = re.compile(r"^(Chapter|Step|Capstone|Case study) (\d+[a-z]?)$")
 OLD_TITLES = [
     "Planning and Human Approval", "Human-in-the-Loop Plan Approval", "HITL Approval", "Identifiers",
     "Distributed Locks", "Nine Silent Failures", "LangGraph State", "Context Injection",
