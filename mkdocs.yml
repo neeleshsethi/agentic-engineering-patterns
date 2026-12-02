@@ -67,6 +67,11 @@ nav:
       - capstone-1-nine-silent-failures.md
       - bridge-evaluation.md
       - capstone-2-when-the-score-passes.md
+  - Case studies:
+      - case-study-1-file-uploads.md
+      - case-study-2-files-across-turns.md
+      - case-study-3-chart-agent.md
+      - case-study-4-chart-agent-as-built.md
   - Appendix (optional):
       - glossary.md
       - "Interactive lessons": lessons/index.html

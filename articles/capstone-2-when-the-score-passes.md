@@ -218,3 +218,5 @@ Review habits that would have caught these earlier:
 - Write down what a change proves and what it doesn't.
 
 The stack is incidental. These are failure classes of any agent that calls tools, asks questions and gets judged by a score.
+
+*Next: [Case study 1 · Letting an agent read an uploaded file](case-study-1-file-uploads.md) — the capstones studied a finished system; the case studies build features from a blank whiteboard and show the bugs that shaped them.*
