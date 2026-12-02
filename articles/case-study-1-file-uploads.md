@@ -139,6 +139,53 @@ Two patterns carry the weight.
 
 **Deterministic id.** `attachment_id = uuid5(chat_id, user_id, client_upload_id, filename)`. A client retry of the same upload overwrites the same prefix instead of leaving an orphan. There is deliberately no content hash: re-uploading the same bytes with a new client id gives a new attachment, which is what "re-upload and start again" should do.
 
+Step through one upload, including a second one that crashes halfway:
+
+<div class="scrubber" data-scrubber markdown="0">
+  <div class="scrubber-stage">
+    <div class="scrubber-step">
+      <span class="scrubber-time">1 · request arrives</span>
+      <div class="scrubber-caption">The body is capped before multipart parsing. A 2 GB upload fails here, before anything is buffered.</div>
+      <pre class="scrubber-item">POST /attachments  deck.pptx  18 MiB   <span class="ok">← under the 25 MiB cap</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">2 · sniff and probe</span>
+      <div class="scrubber-caption">The kind comes from the bytes, not the extension. One prober per kind extracts parts; pictures go to the vision model 8 at a time.</div>
+      <pre class="scrubber-item">kind = PPTX (zip + ppt/presentation.xml)
+parts: slide:1 … slide:20, slide:4:chart:1, …   <span class="ok">← 31 parts</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">3 · write parts</span>
+      <div class="scrubber-caption">Original bytes, pictures and one parquet per tabular part land under the attachment&#x27;s prefix. No manifest yet, so readers can&#x27;t see any of it.</div>
+      <pre class="scrubber-item">{id}/original/deck.pptx
+{id}/parts/slide:4:chart:1.parquet
+{id}/probe.json   <span class="warn">← not written yet: invisible</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">4 · commit marker</span>
+      <div class="scrubber-caption">The manifest is written last. From this moment the file can be claimed and read.</div>
+      <pre class="scrubber-item">{id}/probe.json  attachment_id = {id}   <span class="ok">← committed</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">5 · chip</span>
+      <div class="scrubber-caption">The response carries a chip, so the user sees partial failures before asking a question.</div>
+      <pre class="scrubber-item">&quot;PowerPoint, 20 slides, 1 picture could not be read&quot;   <span class="ok">← upload done</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">6 · a second upload crashes</span>
+      <div class="scrubber-caption">Another upload dies after writing some parts, before its manifest. Nothing points at it.</div>
+      <pre class="scrubber-item">{id2}/parts/sheet:Data.parquet
+{id2}/probe.json   <span class="bad">✗ never written</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">7 · the next turn</span>
+      <div class="scrubber-caption">The chat tries to claim both ids. The claim needs a manifest whose attachment_id matches, so the half-written upload is simply not there. A client retry reuses the same deterministic id and overwrites the same prefix.</div>
+      <pre class="scrubber-item">claim {id}   probe.json ✓   <span class="ok">← bound to the chat</span>
+claim {id2}  probe.json missing   <span class="warn">← invisible, nothing to clean up</span></pre>
+    </div>
+  </div>
+</div>
+
 Trade-offs worth naming:
 
 - The bucket's lifecycle rule counts 7 days from each object's **last write**. `bound-ids.json` is rewritten on every claim, but the parts are not. An old chat can list ids whose manifest has already expired. The read path drops those silently, and nothing tells the user files expire. Tell them.
