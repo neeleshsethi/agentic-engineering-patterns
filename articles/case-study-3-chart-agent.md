@@ -8,7 +8,7 @@ summary: "Replace fixed chart types and rebuild guards with one folder per chat,
 
 [Case study 2](case-study-2-files-across-turns.md) ended with a chart pipeline held together by rules: fixed chart types, a model that *pins* a table ref to a type, a classifier that guards rebuilds, and a 3-turn window over carried rows. Each rule fixed a real bug. Together they capped what charts could be. A user could not ask for a bar-plus-line combo across two turns, change a colour, or chart an insight that needed a computed column.
 
-This page is the redesign: a **target architecture**, reviewed adversarially before it was built. The goal was charts as good as the interactive HTML charts a strong model writes by hand when you ask it in a chat window, with no fixed list of chart types, while refresh, multi-turn edits, combining tables from any turns, replicating an uploaded chart and charting an insight all keep working.
+This page is the redesign: a **target architecture**, reviewed adversarially before it was built. [Case study 4](case-study-4-chart-agent-as-built.md) shows what it became once it shipped. The goal was charts as good as the interactive HTML charts a strong model writes by hand when you ask it in a chat window, with no fixed list of chart types, while refresh, multi-turn edits, combining tables from any turns, replicating an uploaded chart and charting an insight all keep working.
 
 The safe mental model is:
 
@@ -387,3 +387,5 @@ Writing these down is the difference between a design and a wish. Each has an ow
 
     ??? success "Answer"
         Refresh is all or nothing: `t2.2` is static, so `c8` is not refreshable, and `refresh_chart` returns `Static(c8)` without running any SQL. Refreshing only `t4.1` would draw a chart that mixes December rows with a share-of-voice snapshot from an earlier month, and the user couldn't tell. The card should say it can't refresh because one of its inputs is a fixed snapshot, and show that table's age. If the user wants fresh numbers, the main agent can fetch new panel data on a new turn and the chart agent can make a new version of `c8` over it.
+
+*Next: [Case study 4 · The chart agent, as built](case-study-4-chart-agent-as-built.md) — the same design after it merged: which model runs where, what is stored twice on purpose, and refresh scenario by scenario.*

@@ -1,0 +1,348 @@
+---
+summary: "What shipped after the chart-agent design: model routing, content-addressed storage, code-only scores, refresh scenario by scenario, and one real turn traced to its files."
+---
+
+# Case study 4 · The chart agent, as built
+
+> **Design questions:** [When it breaks, how do I fix it for real?](ch2-designing-a-deep-agent.md#fixing-it-for-real) · [Where are the boundaries, and who may write what?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Prove It Works, Explain the Number, Make Operations Idempotent
+
+[Case study 3](case-study-3-chart-agent.md) was the design as it was argued: reviewed by three models, but not yet built. This page is the same system after about a dozen pull requests merged and it ran on a development environment. Read the two side by side. Most of the design survived. The places where the build came out different are the useful part, because they are the things a design document can't tell you.
+
+The safe mental model is:
+
+> A design names the components. The build decides **which model runs where, what is stored twice on purpose, which steps never call an LLM, and how you'd find a failure at 2 a.m.** Write those down as precisely as the design.
+
+## Where it stands
+
+The release went out in small, independently mergeable pieces, the same discipline as [Step 7a](step-7a-event-feed-and-idempotency.md)'s one-change-per-PR rule. In order:
+
+| Piece | What it does for the user |
+| --- | --- |
+| Charts before the answer, reactive mode | The reactive loop calls `make_charts` before it writes the answer. The old chart path is deleted. |
+| Charts before the report, deep mode | Deep mode does the same before it writes the report. |
+| Labels, cleanup, export, cheaper edits | Friendly column labels ("Net Sales (EUR)"). An answer cleanup that removes "see the chart below" when no chart is shown. PNG export. Edits over the same tables run on a cheaper model. |
+| Refresh by chart id | Refresh from each table's recipe, months lined up across sources. |
+| Scores on every chart turn | Code-computed scores in the trace. They only watch; they never change what the user sees. |
+| Charts bind from the manifest | An old turn's table still draws. Numbers default to English grouping (before, every user got lakh grouping). |
+| Pins store chart id and version | In the backend, in the same wave. Refresh of pins goes by chart id. |
+| Sandboxed iframe in the frontend | Draws each chart page in a locked-down iframe. |
+| Readable tables, axis titles, target vs actual | Covered [below](#target-versus-actual). Adds the `search_chat` tool. |
+| Market scoping, "unchanged" for unknown sources | A chart may bind only tables fetched under the screen's market. A source this deployment can't run answers `unchanged`, not `static`. |
+| Verification journeys | Scripted chart journeys in the project's verify skill. |
+| Ten follow-up fixes | Render hardening, a quick-chart fallback, CJK search, id columns not treated as measures, and others. |
+
+The last row matters. Ten fixes landed *after* the main feature merged. Budget for them: a feature that changes what users see always has a tail.
+
+## Which model does which job
+
+The design said "a strong model". The build had to pick one per job, and write down why.
+
+| Job | Model tier | Why this one |
+| --- | --- | --- |
+| Chart agent, new charts | Top tier | Writes the D3 code the user sees. The hardest step. |
+| Chart agent, edits over the same tables | Mid tier | An A/B run: median 22 s against 41 s on the top tier, all 18 saves passed every check, same drawings. |
+| Column labels | Small, low effort | Short business labels for raw column names, once per table. |
+| Answer cleanup | Small, low effort | Finds sentences that claim a card nobody can see. |
+| Reactive orchestrator | Mid tier, low effort | Medium effort cost about 9 s more per call on an interactive turn. |
+| Deep orchestrator | Mid tier, medium effort | Long-horizon planning; medium effort buys most of the gain. |
+| Upload table reader | Vision model, with a fallback | Reads PDF pages and images as tables. |
+
+Two lessons. **Route by job, not by agent.** The same chart agent runs on two models depending on whether it is drawing something new or editing over tables it already has. **Every row has a measured reason.** "Edits are cheaper" is a guess. "22 s versus 41 s, 18 of 18 saves passed, same drawings" is a decision. That is the bar [Bridge · Evaluating an agent](bridge-evaluation.md) sets.
+
+## What changed between design and build
+
+| Design said | Build did | Why |
+| --- | --- | --- |
+| `search_tables(text)` finds old tables. | `search_chat(text)` searches tables, every source's answer text, the conversation, and attached files. | Target figures live in prose, not tables (see target versus actual). |
+| The chart agent sees every source's answer, all turns. | It sees **this turn's** source answers only. Older answers are a `search_chat` away. | The prompt budget. An old answer is rarely needed and always findable. |
+| The table list shows the last 3 data turns. | The last 3 turns in full; **older tables on one line each**. | The model can still see that an older table exists without paying for its details. |
+| A huge table goes to offload. | A table over the prompt budget is shown as a **profile**: stats per column, then the first and last rows. | A profile lets the model design the chart without the rows. Code binds the rows anyway. |
+| `preview_chart` renders the chart. | Renders at **900 px and 380 px**, runs the checks, returns both screenshots. | Phone width is where charts break. |
+| — | `save_table_card(ref)`: a code-written table card with every row, no checks. | Tables don't need a model to draw them. |
+| — | `needs_data`: on an edit turn with no new fetch, tells the main agent the held tables don't cover the ask. | The chart agent can't fetch, so it needs a way to say "go get more". |
+| Refresh decides the rule when the table is fetched. | Same, and **by code only**. The LLM tier of rule detection is switched off at save time. | A rule decided by a model can't be reproduced on refresh. |
+| Rows live in the folder; the checkpoint keeps refs. | Rows live in the folder **and** in a spill blob the checkpoint points at. | See the next section. |
+| A refresh trace in the tracing tool. | One structured log line. The trace was not built. | Honest gap. It's listed below. |
+
+## Storage, as built
+
+```text
+chat-folders/{user}/{chat_id}/
+  manifest.json                  index: tables, history, charts, answers
+  tables/{16 hex of data_hash}.parquet   rows of one table version; same rows = same file
+  tables/t3.1.py                 a run_python table's script
+  spill/{sha256}.json.gz         rows moved out of the LangGraph checkpoint
+  charts/{16 hex of sha256(html)}.html   one chart page, NO rows; rows bound when served
+```
+
+**Files are named by content, not by ref or version.** The manifest maps ref to file, and chart version to file. Two consequences fall out for free. A re-fetch that returns identical rows writes no new file. And a refresh that keeps the chart code points the new version at the **same** HTML file, with new row hashes. Content addressing makes "did anything change?" one hash comparison.
+
+**Two copies of the rows, on purpose.** The design said the checkpoint keeps only refs. The build kept the checkpoint format and swapped each stored table's rows for a `rows_at` pointer (`key`, `sha256`, `field`, `count`) to a spill blob, restored by a custom serializer on load. That removed the 1.5 MB rows-in-checkpoint budget without changing anything that reads the checkpoint.
+
+| Copy | Holds | Read by |
+| --- | --- | --- |
+| Spill blob | Raw rows exactly as the source sent them: strings, `""` for nulls | The checkpoint loader. If the blob is missing, the checkpoint can't load. |
+| Parquet | The typed table, versioned through the manifest | Every chart reader, `run_python`, refresh |
+
+Both are content-addressed and small (about 400 bytes and 4.8 KB in the real turn below). Duplicating them is cheaper than migrating every checkpoint reader in one wave. Name the duplication and its reason, or the next engineer will "fix" it.
+
+**The chart page holds no rows.** It has three blocks: an empty data slot, the model's chart code (about 20 KB), and a pinned D3 build (about 473 KB). The serving route fills in the rows and a nonce. Open a saved chart file in a browser and you see an empty chart; that is correct. It also means the rows in a chart can never drift from the table they claim to use.
+
+**Retention.** The chat folder is kept for two years, as long as chat history. Original uploads still expire after 7 days, and refresh never needs them, because an upload's parsed table is already in the folder.
+
+**No model reads `manifest.json`.** Code reads it and writes it. `query_data` and `run_python` add tables, `save_chart` adds charts and versions, and refresh adds new versions. Each turn, code renders the manifest into the table list and chart list in the prompts.
+
+## What the chart agent actually sees
+
+The design listed the prompt contents. The build pinned them down to the turn, which is what you need when a chart comes out wrong.
+
+```text
+Turn 1 fetched t1.1. Turn 2 fetches t2.1 and asks for a chart.
+
+t2.1  full rows in "Tables this turn", plus its source answer
+t1.1  a few lines in the table list (columns, scope, refresh, "shown in c1")
+      — no rows, no source answer
+turn 1 question and reply: in "Conversation so far"
+
+"Make the turn-1 chart horizontal"   (an edit of c1)
+      → c1's code and all rows of t1.1 are in the prompt
+"Now chart the turn-1 table by region"   (a new chart)
+      → the agent must call read_result_rows("t1.1")
+```
+
+The rule underneath: **rows enter the prompt for this turn's tables and for the tables of any chart being edited. Everything else is a tool call away.** Writing that rule down turned "the agent ignored my old table" from a mystery into an expected behaviour with an obvious fix: name the ref in the notes, and the agent reads it.
+
+## Scores: code, observe-only, on every turn
+
+Each chart turn writes scores to the trace. Each score is the share of the turn's charts (1 is good) that avoided one failure a quality review found. A score that doesn't apply to the turn isn't written. **Every score is computed by code.**
+
+| Score | How | Catches |
+| --- | --- | --- |
+| `chart.checks_first_try` | `save_chart` passed with no retry | Prompt or model regressions |
+| `chart.renders` | The chart drew, and didn't fall back to a table | Blank or broken charts |
+| `chart.numbers_bound`, `chart.units_shown` | Numbers tied to rows; a unit on every measure | Invented numbers, unitless axes |
+| `chart.answer_consistent` | Every `{{chart:id}}` exists; no chart claimed that wasn't saved | False chart claims |
+| `chart.table_shown` | A table the user asked to see got a table card | Missing table cards |
+| `chart.period_covered` | The chart covers the whole period asked for | Partial years drawn as full |
+| `chart.sources_cited` | The chart keeps its source citation | Citations lost to a relabelled row |
+| `chart.edit_scoped` | On an edit turn, only `target_charts` got new versions | The wrong chart changed |
+| `chart.delivered` | The turn showed at least one chart | Turns that promised a chart and drew none |
+| `chart.axis_titled` | Axes with tick text against axis titles in the saved SVG | Untitled axes |
+| `answer.no_routing_talk` | The answer never explains which tool was chosen | "I reused the held table" in the answer |
+
+Three design choices worth copying:
+
+- **Observe-only.** A score never blocks a save or changes what the user sees. Gates live in `save_chart`'s checks; scores measure. Mixing the two means a noisy score can break production.
+- **Idempotent ids.** Score id = `uuid5(trace_id, name)`, so a retried turn upserts instead of double-counting. ([Step 7a](step-7a-event-feed-and-idempotency.md) again.)
+- **Every score maps to a named failure.** "Citations lost to a relabelled row" is the bug from [Case study 2](case-study-2-files-across-turns.md#provenance-every-number-says-where-it-came-from). A score without a failure behind it is decoration.
+
+Not built yet, and said so: two sampled LLM judges (reuse scope, visual quality) and any refresh score.
+
+**Offline evals while building.** A multi-turn journey dataset (this page's scenarios plus every journey from the old pipeline's refactor guide), each item with code assertions such as *"turn 4: c1 is v2, c2 to c6 unchanged"* or *"turn 5: `run_python` inputs are t1.2 and t5.1, never t2.1"*. Each run is a scored dataset run, so two builds diff side by side. The release gate for "users are happier" is a side-by-side: thumbs-down chart sessions replayed, old and new screenshots in an annotation queue, and domain experts pick the better one.
+
+## Refresh, as built
+
+Refresh is plain code with two exceptions: an LLM may rewrite fixed dates in a query, and the chart agent runs only when a refreshed table comes back with different columns.
+
+### LLM or code, step by step
+
+| Step | LLM or code | Why |
+| --- | --- | --- |
+| Refresh rule, set when the table is saved | Code | Pattern rules over the SQL and question. The LLM tier is switched off here. |
+| Trigger and request | Code | Ids only: `{chat_id, chart_id, user_id}`. No SQL, no rows from the browser. |
+| Plan the tables | Code | Reads each recipe in the manifest. |
+| SQL that already rolls | Code | Runs as stored. An LLM rewrite once moved such a window to today and dropped months with no data yet. |
+| SQL with fixed dates | **LLM, inside the warehouse** | Decides whether the SQL is dynamic and rewrites its dates. Code checks the result is a read-only SELECT with the same tables, columns, grouping and joins, and falls back to its own date rewrite. |
+| Run the query | Code | On the recipe's own source, strictly. An unknown source is an error, never a default. |
+| Line up months | Code | Calendar math. |
+| Did the rows change | Code | Row compare and hash. |
+| Column labels | Code | Kept from the stored table. A new column gets a rule-based label; the labelling model is not called. |
+| `run_python` tables | Code | The same stored script in the sandbox. |
+| Rebind (same columns) | Code | Same chart code, new rows. |
+| Redraw (columns changed) | LLM | The chart agent, with a note naming old and new columns. |
+| Version and reply | Code | `llm_calls` counts the redraw only. |
+
+Notice the row for SQL that already rolls. The obvious design ("let a model rewrite every query's dates") was tried, and it broke a query that was already correct. **Don't send work to a model that code can prove needs no change.** And where a model does run (the date rewrite), code checks its output and has a fallback, so a bad rewrite can't reach the user.
+
+### The planner
+
+Refresh walks each table's recipe, depth first, visiting each table once:
+
+| `made_by.kind` | What the planner does |
+| --- | --- |
+| `sql`, rule `rolling` or `open_period` | Adds a query on the table's own source. |
+| `sql`, rule `static` | Stops: the whole chart is static ("t1.2 covers a fixed period"). |
+| `sql` on a source this deployment can't run | Notes it. If nothing else stops the plan, the chart is `unchanged` with that reason. |
+| `source_answer` (a panel answer without SQL) | Stops: static. |
+| `script` (`run_python`) | Visits each input first, recursively, then adds the script. A script over a script is ordered inputs-first. |
+| `upload` | Nothing to run. Its stored rows are used as they are. |
+| A table marked `superseded_by` | Skipped. |
+
+No query in the plan at all means static.
+
+The `unchanged`-not-`static` row is a fix worth studying. On the backend, a `static` answer freezes a pin's refresh **for good**. Before the fix, a deployment that simply hadn't loaded one source's settings answered `static`, and every pin over that source was frozen forever by a config gap. The fix separates *"this can never refresh"* from *"this can't refresh here, today"*. An irreversible state should only follow from a permanent cause.
+
+### Atomic by construction
+
+```text
+plan → run all SQL (parallel) → line up months → compare
+     → re-run scripts whose inputs changed (in plan order)
+     → save tables → decide the chart outcome → reply
+```
+
+Nothing is written until every query and script has succeeded. Any failure raises before the save step, so the chart, its tables and the pin stay exactly as they were. There is no partial refresh to clean up.
+
+### Four scenarios
+
+**A · One table with rolling SQL.** Plan: one query, no scripts. The SQL already computes its window from the latest month of data, so it runs as stored. Same rows: `unchanged`, no new version. New rows: a new parquet, and chart v2 rebinds the *same* HTML file with the new hash. `llm_calls=0`.
+
+**B · One chart over two sources.** Both queries run in parallel, each on its own source's connection with its own rewrite decision. Sales ends in December, calls end in November, so sales is cut back to November and the chart has no month with sales but no calls. Both tables change, the columns are the same, and the chart rebinds: `queries=2 scripts=0 tables_changed=2 llm_calls=0`. If either table were a panel answer or a fixed period, the chart would be static before any SQL ran.
+
+**C · `run_python` over an uploaded plan and a live table.**
+
+```text
+plan     visit t3.1 (script)
+           → visit t1.1 (upload): nothing to run
+           → visit t2.1 (sql, rolling): add query
+           → add script t3.1 after its inputs
+run SQL  t2.1
+compare  t2.1 changed?
+  no  →  no input changed → t3.1 is NOT re-run → unchanged
+  yes →  re-run t3.1 in the sandbox:
+           inputs/t1.1.parquet   stored upload rows
+           inputs/t2.1.parquet   NEW rows
+         read back the output with t3.1's title, compare
+save     t2.1 v2 and t3.1 v2 together → chart rebinds
+```
+
+SQL always runs before scripts, because a script reads its inputs' new rows. The uploaded file never changes on refresh, and a chart over uploads alone is static. If the script fails on the new rows (a column it reads is gone), nothing is saved: not t2.1, not t3.1, not the chart.
+
+**D · The refreshed table comes back with different columns.** The stored chart code may read a column that no longer exists. Refresh calls the chart agent with `target_charts=["c6"]` and a note: *"t2.1 was MONTH, NET_SALES; now MONTH, NET_SALES, UNITS. Redraw c6."* `llm_calls=1`.
+
+### Every outcome at a glance
+
+| Situation | Status | What runs | Pin |
+| --- | --- | --- | --- |
+| All rolling SQL, rows the same | `unchanged` | The SQL, then nothing | Refresh time updates |
+| Rows changed, columns the same | `refreshed` | SQL, changed scripts, rebind | Moves to the new version |
+| Columns changed | `refreshed` | SQL, scripts, chart-agent redraw | Moves to the new version |
+| A table is an answer with no SQL | `static` | Nothing | Frozen for good |
+| A SQL table covers a fixed period | `static` | Nothing | Frozen for good |
+| Only uploads or input-less scripts | `static` | Nothing | Frozen for good |
+| A source this deployment can't run | `unchanged` + reason | Nothing | Stays refreshable |
+| A query or script fails | HTTP error | Stops; nothing saved | Left as it was |
+
+Versions only move forward. A save is the current version plus one; a save with the same code and tables returns the existing version. The backend takes a returned version only when it is higher than the pin's own.
+
+## Target versus actual
+
+A user asks: *"How is Brand A doing against the monthly target in the attached brand plan?"* Before this change the chart showed actual bars only. The target was in a file, and nothing carried it to the chart.
+
+The fix had three parts.
+
+**1. The notes become an analyst's brief.** The orchestrator's `make_charts` notes now say what the chart must show, any comparison the question implies (target, plan, budget, benchmark, prior period, peer) with each reference figure's value, unit, period and origin, and the finding the answer will lead with. The chart agent's prompt asks *"what does this compare against?"* first. "How are we doing" means against the target, even if the user didn't say "target".
+
+**2. The chart agent can look for itself.** `search_chat` searches every turn's tables, every source's answer text, the conversation and the text of attached files. The code names no source, so a source added next year is covered with no change. The PR tested this with a made-up source.
+
+**3. A figure stated in text becomes a table.** A target that exists only as words is never typed into chart code; the numbers-bound check would refuse it. The agent first saves it as a one-row table with a `SOURCE` column ("brand plan, attached file"), then binds it beside the actuals. That table is a `run_python` table with **no inputs**, so code records it as `static`. On refresh, the actuals re-run and the target keeps its value; the chart is not frozen, because another table still rolls. A chart over the target alone is static.
+
+The prototype ran each case 3 times per setup:
+
+| Result | What it means |
+| --- | --- |
+| Target drawn in 18 of 18 runs | Across both setups and every case: attached plan, earlier source answer, earlier target table. |
+| Brief alone: 3 of 3 on the upload case | When the orchestrator passes the figure, the chart agent draws it every time. |
+| Search alone: 2 of 3 | With an empty brief, `search_chat` found the target twice; the third run got it from a target column the orchestrator had put in its SQL. |
+
+**Both ship.** The brief is the cheap path that worked every time. Search is the backstop when a low-effort orchestrator forgets the figure, and the only path for figures in older turns' answers. Defense in depth, measured.
+
+One honest caveat: the footnote *"Target from the brand plan; not refreshed"* comes from the chart agent's prompt, not from code, so it depends on the model following it. Know which of your guarantees are code and which are prompt.
+
+### Readable tables and axis titles
+
+The same change made table cards readable: descriptive columns (month, market, account) first, then measures; a column with one value on every row shown once as a caption ("Market: M1 · Brand: A"); a light bar behind each number, sized against its column, with negatives drawn from zero; columns empty on every row hidden with a note. And the chart agent is told to title every axis from the column's friendly label, with the unit on the measure axis.
+
+## One real turn, field by field
+
+The fastest way to understand a system you built is to take one real trace and find every file it produced. One reactive turn: turn 4 of a chat, one table back from the sales source (`t4.1`, 16 rows), and the chart agent saved `c2`, a table card, and `c3`, a line of actual volume with a projection and its confidence band.
+
+```text
+chat-folders/<user>/<chat_id>/
+  manifest.json                  12.9 KB
+  tables/f524….parquet           t3.1  14 rows
+  tables/3c9e….parquet           t4.1  16 rows
+  spill/25e2….json.gz            turn 3 rows
+  spill/f058….json.gz            turn 4 rows
+  charts/3a35….html              c1 v1 (turn 3)
+  charts/1445….html              c2 v1, table card
+  charts/837f….html              c3 v1, line + band
+```
+
+```json
+"t4.1": {"turn": 4, "source": "SALES_DB",
+  "rows": 16, "complete": true,
+  "data_hash": "3c9e…", "key": "tables/3c9e….parquet",
+  "same_rows_as": null, "asking": false,
+  "scope": {"kind": "known", "filters": [], "period": null, "partial": true},
+  "refresh": {"kind": "rolling", "spec": {"is_relative": true,
+    "anchor": "current_date", "rewrite_strategy": "reexecute"}},
+  "made_by": {"kind": "sql", "sql": "WITH … MAX(period) … UNION ALL …"},
+  "superseded_by": null,
+  "spans": [{"column": "PERIOD_CD", "first": "202603", "last": "202706"}]}
+```
+
+What reading the real fields taught:
+
+| Field | Meaning | What this turn showed |
+| --- | --- | --- |
+| `title` | Copied from the source result. Empty if the source sent none. | `t3.1` had none, so chart `c1` was titled `"t3.1"`. A fallback to an internal ref leaked into the UI. |
+| `refresh.kind` | Set once at save time, by rules only. No relative signal means static. | `t4.1` is rolling: its SQL computes the window from `MAX(...)`. |
+| `rewrite_strategy` | `reexecute` runs the stored SQL as is; otherwise the in-warehouse LLM rewrites the dates. | `reexecute`. |
+| `anchor` | `latest_available_data` or `current_date`. **A label only: refresh never reads it.** | `current_date`, though this SQL actually anchors on the latest month of data. Don't trust a field nothing reads. |
+| `scope` | Filters and period from the **outermost** WHERE, parsed from SQL. `partial: true` means some conditions weren't captured. | No filters, `partial: true`: every filter sat inside CTEs under a top-level `UNION ALL`. Scope parsing is best-effort; the flag says so. |
+| `spans` | First and last value of each period column. Tells the models a period outside the range needs a fresh fetch, not an edit. | `PERIOD_CD` 202603 to 202706. A month-*name* column gets no span. |
+| `same_rows_as` | Points a later ref at an earlier one with the same hash, so a re-fetch isn't mistaken for new data. | `null`. |
+| `checks`, `axis_titles` | Only model-drawn charts are checked. Code-written table cards have `checks: []`. | `c3`: 13 checks passed, 2 of 2 axes titled. |
+
+Two of those rows are bugs found by reading, not by testing: a title falling back to an internal ref, and a field (`anchor`) that looks authoritative but that nothing reads. **Walk one real trace through every store at least once before you call a system understood.** It is [Capstone 1](capstone-1-nine-silent-failures.md)'s method applied to a healthy turn.
+
+When a refresh goes wrong, the path is: find the one `chart_refresh` log line (`status`, `version`, `queries`, `scripts`, `tables_changed`, `llm_calls`, `seconds`), then the manifest. `history` holds the table versions from before the refresh, and the chart's `versions[]` shows whether a new version was written.
+
+## Still open
+
+- **Refresh wording.** A rebind reuses the chart code as is and runs no wording check, so a phrase like "sales rose" can become false after refresh. The proposal stands: re-run the insight check on refresh and call the chart agent for text only when it fails.
+- **A refresh trace.** Refresh logs one line but opens no trace, so it is invisible to the scores and journeys above.
+- **Refresh scores and LLM judges.** Designed, not built.
+- **Chat deletion.** Confirm the delete route removes the folder prefix.
+- **Latency budget.** p50/p95 for a 4-chart turn on a replay.
+
+Settled since the design: the sandbox reads and writes parquet as raw bytes (measured: two 200,000-row tables joined into a 4 MB output in about 12 s, one run); a pin follows a chart's newest version and never moves back; charts draw their own filter dropdowns, and old pinned cards stay on the old renderer.
+
+## Review checklist
+
+- Does every model choice have a measured reason next to it?
+- Is there a table of every difference between the design and the build?
+- Are files named by content, so "did anything change?" is one hash compare?
+- If rows are stored twice, is the reason written down where the next engineer will see it?
+- Are scores computed by code, observe-only, idempotent, and each tied to a named failure?
+- Does refresh run with no LLM call when code can prove nothing needs rewriting?
+- Does any irreversible state (a frozen pin) follow only from a permanent cause?
+- Is refresh atomic: nothing saved unless every query and script succeeded?
+- Has someone walked one real trace through every file it produced?
+
+---
+
+!!! check "You should now understand"
+    - Why the build routes the same agent to different models by job, and why each choice needs a measurement
+    - Why content-addressed file names make change detection and rebinding cheap
+    - Why the build stores rows twice, and when duplication beats migration
+    - Why scores are code-only and observe-only, with idempotent ids
+    - Which refresh steps call an LLM, and why "already rolling" SQL must never be rewritten
+    - Why `unchanged` and `static` must stay different states
+    - How a target stated only in text becomes a static one-row table that survives refresh
+
+??? question "Try this"
+    **A new deployment goes live without the settings for one of the two warehouse sources. A user clicks refresh on a pinned chart that uses one table from each source, both rolling. What should happen, and what would happen if the service answered `static`?**
+
+    ??? success "Answer"
+        The planner adds a query for the source it can run and notes the one it can't. Because nothing permanent stops the plan, the chart answers `unchanged` with the reason ("t2.1 comes from a source that can't be re-run here yet"). Nothing is saved, and the pin stays refreshable, so the next deploy with the right settings refreshes it normally. If the service answered `static`, the backend would set the pin's refresh to frozen **for good**: a temporary config gap would permanently disable refresh on every affected pin, with no error anyone would notice. Irreversible states must follow only from permanent causes, such as a fixed-period query or a source answer with no SQL.
