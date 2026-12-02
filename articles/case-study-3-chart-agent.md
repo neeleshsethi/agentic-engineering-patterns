@@ -171,6 +171,63 @@ chats/{user}/{chat_id}/
 
 ## Walkthrough: five turns and a refresh
 
+Step through the whole chat first: what the user sees, and what lands in the chat folder. The detail for each turn follows.
+
+<div class="scrubber" data-scrubber markdown="0">
+  <div class="scrubber-stage">
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 1 · three charts</span>
+      <div class="scrubber-caption">One query_data call across two sources. Code writes every table to the folder with its SQL and refresh rule, then the chart agent draws three charts before the answer is written.</div>
+      <pre class="scrubber-item">screen:  c1 accounts (bar) · c2 monthly sales (line) · c3 territories (bar)
+folder:  + t1.1 t1.2 t1.3   + c1 c2 c3 v1   <span class="ok">← rows and recipes stored</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 2 · two more</span>
+      <div class="scrubber-caption">A second source adds call volume and the panel&#x27;s share of voice. The panel has no SQL, so its table is stored as static.</div>
+      <pre class="scrubber-item">screen:  + c4 call volume (line) · c5 share of voice (donut)
+folder:  + t2.1 (rolling)
+         + t2.2 (static: panel answer, no SQL)   <span class="warn">← can never refresh</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 3 · combine two turns</span>
+      <div class="scrubber-caption">&quot;Show sales and call volume together.&quot; The chart code joins t1.2 and t2.1 by month. One chart, two turns, two sources.</div>
+      <pre class="scrubber-item">screen:  + c6 sales (bars) + calls (line)
+folder:  + c6 v1  uses [t1.2, t2.1]   <span class="ok">← no new fetch</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 4 · edit an old chart</span>
+      <div class="scrubber-caption">&quot;Make the accounts chart from the first answer a donut.&quot; The main agent resolves c1 from the on-screen list. The chart agent edits c1&#x27;s code and saves a new version under the same id, so pins follow.</div>
+      <pre class="scrubber-item">screen:  c1 is now a donut; c2–c6 unchanged   <span class="ok">← only the target changed</span>
+folder:  c1 v2</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 5 · reuse or fetch?</span>
+      <div class="scrubber-caption">&quot;Sales per rep call each month.&quot; read_table_info shows t2.1&#x27;s SQL has no brand filter: it counts calls for every brand. Any doubt means fetch.</div>
+      <pre class="scrubber-item">t1.2 sales: brand A ✓ months ✓ complete ✓   <span class="ok">← reuse</span>
+t2.1 calls: brand ✗ (all brands)   <span class="bad">✗ do not use</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 5 · fetch the gap</span>
+      <div class="scrubber-caption">Fetch only Brand A calls as t5.1, then compute the ratio with run_python. The output keeps its script and inputs, so it refreshes too.</div>
+      <pre class="scrubber-item">folder:  + t5.1 (Brand A calls)
+         + t5.2 = run_python(inputs=[t1.2, t5.1])
+screen:  + c7 sales per call   <span class="ok">← right numbers</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">December · refresh c6</span>
+      <div class="scrubber-caption">The request carries only the chart id. Code walks c6 → t1.2, t2.1 → two SQL queries, runs both in parallel, shifts the dates, lines up the months.</div>
+      <pre class="scrubber-item">POST /charts/c6/refresh
+SQL A (SALES_DB) ‖ SQL B (ACTIVITY_DB)</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">December · rebind</span>
+      <div class="scrubber-caption">Same columns, new rows: the same chart code is bound to the new tables. No model runs. The old version stays readable.</div>
+      <pre class="scrubber-item">folder:  t1.2 v2, t2.1 v2   c6 v2 (same code)   <span class="ok">← llm_calls = 0</span>
+screen:  c6 now Jul–Dec</pre>
+    </div>
+  </div>
+</div>
+
 **Turn 1 — three charts.** *"Brand A, market M1: top 5 accounts by revenue, monthly sales for the last 6 months, and the top 5 territories by field visits."*
 
 The main agent makes **one** `query_data` call routed to two sources. As each table arrives, code fetches every partition and writes it to the folder. The refresh rule is decided now, from this turn's question and the SQL, and stored with the table.

@@ -217,6 +217,56 @@ save     t2.1 v2 and t3.1 v2 together → chart rebinds
 
 SQL always runs before scripts, because a script reads its inputs' new rows. The uploaded file never changes on refresh, and a chart over uploads alone is static. If the script fails on the new rows (a column it reads is gone), nothing is saved: not t2.1, not t3.1, not the chart.
 
+Step through scenario C, including the branch where the script fails:
+
+<div class="scrubber" data-scrubber markdown="0">
+  <div class="scrubber-stage">
+    <div class="scrubber-step">
+      <span class="scrubber-time">1 · plan</span>
+      <div class="scrubber-caption">The chart uses t3.1, a run_python table. The planner visits its inputs first: the upload has nothing to run, the SQL table adds a query, and the script goes after both.</div>
+      <pre class="scrubber-item">c7 → t3.1 (script) → t1.1 (upload), t2.1 (sql, rolling)
+queries: [t2.1]   scripts: [t3.1]   <span class="ok">← inputs before scripts</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">2 · run the SQL</span>
+      <div class="scrubber-caption">t2.1 runs on its own source. Its stored rule says the SQL already rolls, so it runs exactly as stored.</div>
+      <pre class="scrubber-item">t2.1 on SALES_DB  (reexecute)</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">3 · compare</span>
+      <div class="scrubber-caption">The new rows are compared with the stored parquet. Nothing has been written yet.</div>
+      <pre class="scrubber-item">t2.1: new December row   <span class="warn">← changed</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">4 · re-run the script</span>
+      <div class="scrubber-caption">t3.1&#x27;s stored code runs in the sandbox. The upload is passed as stored; the changed input is passed as its new rows.</div>
+      <pre class="scrubber-item">inputs/t1.1.parquet  stored upload rows
+inputs/t2.1.parquet  NEW rows
+run tables/t3.1.py  → out/&lt;t3.1 title&gt;</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">5a · success: save</span>
+      <div class="scrubber-caption">Only now is anything written. Both changed tables get new versions, and the old entries move into history.</div>
+      <pre class="scrubber-item">t2.1 v2   t3.1 v2   <span class="ok">← saved together</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">6a · success: rebind</span>
+      <div class="scrubber-caption">Same columns, so the chart&#x27;s existing code is bound to the new rows. The new chart version points at the same HTML file.</div>
+      <pre class="scrubber-item">c7 v2 = rebind   llm_calls=0   <span class="ok">← pin moves to v2</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">5b · failure instead</span>
+      <div class="scrubber-caption">Suppose the new rows lack a column the script reads. The script errors, and refresh raises before the save step.</div>
+      <pre class="scrubber-item">t3.1.py: KeyError &#x27;MONTH&#x27;   <span class="bad">✗ RefreshExecutionError</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">6b · nothing saved</span>
+      <div class="scrubber-caption">No new t2.1, no new t3.1, no new chart version. The pin stays exactly as it was, and there is nothing half-written to clean up.</div>
+      <pre class="scrubber-item">t2.1 v1   t3.1 v1   c7 v1   <span class="ok">← atomic: all or nothing</span></pre>
+    </div>
+  </div>
+</div>
+
 **D · The refreshed table comes back with different columns.** The stored chart code may read a column that no longer exists. Refresh calls the chart agent with `target_charts=["c6"]` and a note: *"t2.1 was MONTH, NET_SALES; now MONTH, NET_SALES, UNITS. Redraw c6."* `llm_calls=1`.
 
 ### Every outcome at a glance

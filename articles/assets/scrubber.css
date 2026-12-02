@@ -93,11 +93,14 @@
 
 .scrubber-dots {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.3rem;
   flex: 1;
+  min-width: 0;
   justify-content: center;
 }
-.scrubber-dot {
+/* Scoped under .scrubber-controls so it outranks the generic button rule above. */
+.scrubber-controls .scrubber-dot {
   width: 0.5rem;
   height: 0.5rem;
   border-radius: 50%;
@@ -106,7 +109,7 @@
   background: var(--md-default-fg-color--lighter);
   cursor: pointer;
 }
-.scrubber-dot.is-active {
+.scrubber-controls .scrubber-dot.is-active {
   background: var(--md-primary-fg-color);
   transform: scale(1.2);
 }

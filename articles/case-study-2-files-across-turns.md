@@ -80,6 +80,46 @@ Turn 2   query returns one table   → t1  (again!)
 
 `t<turn>.<n>` fixes it: turn 1's tables are `t1.1`, `t1.2`; turn 2's are `t2.1`. An id must be unique over the whole scope in which it is visible, and the model sees the whole thread.
 
+Step through the same two turns, first with per-request refs and then with turn-scoped refs:
+
+<div class="scrubber" data-scrubber markdown="0">
+  <div class="scrubber-stage">
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 1 · old scheme</span>
+      <div class="scrubber-caption">The query returns two tables. Refs are minted per request, starting at t1. The tool message saying &quot;t1 = Monthly sales&quot; is now in history.</div>
+      <pre class="scrubber-item">t1 = Monthly sales     t2 = Sales by account
+history: &quot;…t1 (Monthly sales)…&quot;   <span class="ok">← fine so far</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 2 · old scheme</span>
+      <div class="scrubber-caption">A new query returns one table. The counter restarts, so it is t1 again.</div>
+      <pre class="scrubber-item">t1 = Calls by territory   <span class="warn">← same name, different table</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 2 · the pin</span>
+      <div class="scrubber-caption">The user says &quot;draw the sales trend as a line&quot;. The model reads history and pins t1, meaning turn 1&#x27;s table.</div>
+      <pre class="scrubber-item">model: charts: [{table_ref: &quot;t1&quot;, chart_type: &quot;line&quot;}]</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 2 · the bind</span>
+      <div class="scrubber-caption">Code binds t1 to the current request&#x27;s t1. Every component reports success.</div>
+      <pre class="scrubber-item">draws: Calls by territory as a line   <span class="bad">✗ wrong chart, no error</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 1 · new scheme</span>
+      <div class="scrubber-caption">Refs carry the turn. Turn 1&#x27;s tables are t1.1 and t1.2.</div>
+      <pre class="scrubber-item">t1.1 = Monthly sales   t1.2 = Sales by account</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Turn 2 · new scheme</span>
+      <div class="scrubber-caption">Turn 2&#x27;s table is t2.1. Nothing can collide, and no shared state was read to mint it.</div>
+      <pre class="scrubber-item">t2.1 = Calls by territory
+model: charts: [{table_ref: &quot;t1.1&quot;, chart_type: &quot;line&quot;}]
+draws: Monthly sales as a line   <span class="ok">← the chart the user meant</span></pre>
+    </div>
+  </div>
+</div>
+
 **Why not "highest ref in state, plus one"?** Two parallel tool calls in one model message both see the state from before either wrote, so both would mint the same ref. Window eviction would also recycle refs that still appear in message history. Putting the turn in the ref makes it unique without reading shared state. ([Step 4](step-4-identifiers.md) makes the same argument for run identifiers.)
 
 **One counter for every tool.** Source queries, `run_python` output tables and file reads all share the turn's counter, in both modes. In one turn the refs run `t3.1`, `t3.2`, `t3.3` whichever tool made each table. Earlier, file tables used a separate `f` series, so a deck's chart types could only be applied as one turn-wide hint, and mixed types cancelled each other out. One series means the model never needs to know where a table came from to name it.
@@ -113,6 +153,47 @@ def once_per_turn(entries):
 
 !!! warning "The core lesson: dedupe where results merge, not in the tool"
     The first fix was a check inside the tool: "has this part already been read?" It failed for two reads in the same model message. They ran concurrently, and each saw the state from before the other wrote, so both passed the check. Only the **reducer** sees both writes. Then the same rule had to run on the **stream** path too, because the chart step reads the live stream's context, not the checkpoint. One function serves both. This is [Step 7a](step-7a-event-feed-and-idempotency.md)'s lesson in a new place: an idempotency check is only as good as the point where all the writers meet.
+
+Step through the race that defeated the tool-level check:
+
+<div class="scrubber" data-scrubber markdown="0">
+  <div class="scrubber-stage">
+    <div class="scrubber-step">
+      <span class="scrubber-time">t = 0 · one model message</span>
+      <div class="scrubber-caption">The model planned the same read twice and emits two parallel tool calls in one message. Both start from the same state.</div>
+      <pre class="scrubber-item">call A: read_attachment(slide:4:chart:1)
+call B: read_attachment(slide:4:chart:1)
+source_results: []</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">t = 1 · both check</span>
+      <div class="scrubber-caption">Each tool asks &quot;is this part already in source_results?&quot; against the state from before the message. Neither has written yet.</div>
+      <pre class="scrubber-item">A: already read? no   <span class="warn">← stale view</span>
+B: already read? no   <span class="warn">← same stale view</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">t = 2 · both write</span>
+      <div class="scrubber-caption">Each returns one evidence record. The tool-level check passed twice.</div>
+      <pre class="scrubber-item">A → UPLOAD:a1b2/slide:4:chart:1:9f3e
+B → UPLOAD:a1b2/slide:4:chart:1:9f3e</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">t = 3 · old reducer</span>
+      <div class="scrubber-caption">Plain append keeps both. The chart step draws the table twice.</div>
+      <pre class="scrubber-item">source_results: [rec, rec]   <span class="bad">✗ every table shown twice</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">t = 3 · new reducer</span>
+      <div class="scrubber-caption">The reducer is the only place that sees both writes. It keys upload evidence by (provenance_id, turn_id) and keeps the first.</div>
+      <pre class="scrubber-item">source_results: [rec]   <span class="ok">← one record</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">t = 4 · the stream path</span>
+      <div class="scrubber-caption">The chart step reads the live stream&#x27;s context, not the checkpoint. The same once_per_turn function runs there too, or the duplicate comes back on screen.</div>
+      <pre class="scrubber-item">stream context: [rec]   <span class="ok">← same rule on both paths</span></pre>
+    </div>
+  </div>
+</div>
 
 Two more identity rules:
 
