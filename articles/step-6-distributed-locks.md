@@ -17,7 +17,7 @@ The fix was one condition on the delete. The wider lesson is about expiry. A lea
 
     - **Conditional writes.** A write that succeeds only if a condition holds at that instant, and a rejected write as the normal "someone else got there first" signal. Taught in the [DynamoDB and SQS bridge](bridge-dynamodb-and-sqs.md).
     - **The double-approve race.** Two requests trying to resume the same paused thread. Introduced in [Step 3](step-3-planning-and-human-approval.md).
-    - **Idempotency key versus `seq`.** A key that comes out the same when a step is replayed, and a counter that does not. Introduced in [Step 4](step-4-identifiers.md#identity-for-safe-replay-idempotency-key-versus-seq). The write fence below depends on it.
+    - **Idempotency key versus `seq`.** A key that comes out the same when a step is replayed, and a counter that does not. Introduced in [Step 4](step-4-identifiers.md#four-questions-for-any-identifier). The write fence below depends on it.
 
 ## Why the lock exists
 
