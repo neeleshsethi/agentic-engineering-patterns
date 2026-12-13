@@ -40,6 +40,8 @@ The `agent-events` table is the one place a sequence number is a real, writer-al
 
 `seq` is also the reader's cursor and the browser's `Last-Event-ID`. Gaps are fine; monotonicity is not. `idem_key` is the dedup identity. The scheme works because exactly one of the two changes on replay and the other does not.
 
+We learned the split the hard way. Our first reader deduplicated on `seq`. After a crashed worker's replacement re-emitted its progress events, the replayed rows carried new `seq` values, nothing matched, and every section appeared twice.
+
 ## How `idem_key` Is Replay-Stable
 
 `idem_key = "{task_id}#{n}"`:
