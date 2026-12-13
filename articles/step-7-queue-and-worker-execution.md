@@ -1,10 +1,16 @@
 ---
-summary: "Move approved work out of the API process and make replay safe."
+summary: "Our worker's first job ran fine and its second died with \"Event loop is closed\". Moving work to a worker means the worker process, not the request, is now the thing that lives for days."
 ---
 
 # Step 7 · Queue and worker execution
 
-> **Design question:** [What happens when it crashes halfway?](ch2-designing-a-deep-agent.md#crash-halfway) · **Principles:** Make Operations Idempotent, Separate Before Serializing Shared State
+Our worker ran its first job perfectly. The second job died on its first model call with `Event loop is closed`.
+
+Each job called `asyncio.run()`, which creates a fresh event loop and closes it when the job ends. The HTTP client was cached so jobs could reuse its connections. But an async client belongs to the event loop that created it. On the second job, the cached client still pointed at the first job's loop, which was already closed.
+
+Nothing about this showed up in a request handler, because a request handler never outlives its loop. A worker does. It runs job after job in one process for days. Once approved work moves out of the API and onto a worker, **the worker process becomes the long-lived thing, and anything it caches has to live as long as the process does.** This page builds that worker.
+
+> **Design question:** [What happens when it crashes halfway?](ch2-designing-a-deep-agent.md#crash-halfway) · **Principles:** Make Operations Idempotent, Separate Before Serializing Shared State, Encode Lessons in Structure, Boundary Discipline
 
 !!! note "Before you read"
     This page assembles pieces taught earlier. Skim the linked section first if any is hazy.
@@ -13,9 +19,19 @@ summary: "Move approved work out of the API process and make replay safe."
     - **SQS FIFO behavior.** Message groups, the visibility timeout, and redelivery after silence. Taught in the [DynamoDB and SQS bridge](bridge-dynamodb-and-sqs.md).
     - **The lease and the zombie.** A lock that expires unless renewed, and a frozen worker that wakes after losing it. Taught in [Step 6](step-6-distributed-locks.md).
 
+## Where the run executes
+
 A long agent run should survive a worker crash, a deploy, and a client that closes its laptop. That means the run cannot live in one process's memory. It has to live in durable storage, and every process (the API, the worker, a failure detector) has to be able to reconstruct it from there.
 
-This article covers what happens *after* a plan is approved: the run is handed to a background worker, executes for tens of minutes, streams progress to the browser, and can be resumed by a different worker if the first one dies. It assumes the vocabulary from the [Glossary](glossary.md) ([checkpoint](glossary.md#checkpoint), [replica](glossary.md#replica), [lease](glossary.md#lease), [idempotency](glossary.md#idempotency)) and builds directly on [Step 6 · Distributed locks](step-6-distributed-locks.md).
+There are three places an approved run can execute:
+
+| Option | What it costs |
+| --- | --- |
+| A background task in the API process ([Step 5](step-5-streaming-and-background-work.md)) | Nothing to run. The task dies with the process on a deploy or crash, and nothing retries it. |
+| A queue and a separate worker (chosen) | You run the queue, the worker, a run-state record and the pickup ritual on this page. |
+| A managed agent server | LangGraph's Agent Server creates runs on a thread and executes them in the background, with the `multitask_strategy` from Step 6 deciding what a second run on the same thread does. You take its storage and its run model. |
+
+This page covers the second option: the run is handed to a background worker, executes for tens of minutes, streams progress to the browser, and can be resumed by a different worker if the first one dies. It assumes the vocabulary from the [Glossary](glossary.md) ([checkpoint](glossary.md#checkpoint), [replica](glossary.md#replica), [lease](glossary.md#lease), [idempotency](glossary.md#idempotency)) and builds directly on [Step 6 · Distributed locks](step-6-distributed-locks.md).
 
 ## Two Streams, Two Tables, Two Audiences
 
@@ -32,6 +48,8 @@ worker executes graph
 
 Keep them in separate tables. An outage of the events table then makes the feed go quiet while the run keeps executing. Narration is allowed to fail; truth is not. If you conflate them, a feed write failure can take down a real run.
 
+**Principle · Separate Before Serializing Shared State.** The checkpoint and the feed are written by the same worker, but they do not need the same object. Giving each its own table means neither can block the other.
+
 ## One Worker Per Thread, As A Transport Guarantee
 
 Two runs on the same conversation must not execute concurrently, or they corrupt each other's state. You can enforce this with application code, or you can push it down into the queue.
@@ -44,7 +62,7 @@ queue delivers at most one in-flight message per group
 different threads (groups) still run fully in parallel
 ```
 
-Serialize only where correctness needs it (per thread), and keep parallelism everywhere else (across threads).
+Serialize only where correctness needs it (per thread), and keep parallelism everywhere else (across threads). The FIFO group is not the whole story, though. If a run outlives the message's visibility timeout, the queue can hand the same message to a second worker, which is why the run lock from Step 6 still backs it.
 
 ## Persist Intent Before You Enqueue
 
@@ -62,6 +80,8 @@ send_message({"thread_id": thread_id, "run_id": run_id}, group_id=thread_id)
 ```
 
 A lost message can be re-enqueued, but a lost approval cannot be reconstructed. The queue message is deliberately tiny: a pointer plus intent. The real state, including the pending resume decision, is already in the checkpoint. A double-clicked approve produces a byte-identical message, which content-based deduplication drops.
+
+Two standard names cover this. Sending a pointer instead of the payload is the **claim check** pattern: the message says where to find the work, and storage holds the work. Writing durable state before the message is the ordering half of the **transactional outbox** pattern. A full outbox also has a relay that sends the message from the stored record, so a crash between steps 2 and 3 cannot leave a run sitting in `queued` with no message behind it.
 
 The approval decision is not written as a normal state field. It is staged into LangGraph's pending-writes area, so the paused `interrupt()` can consume it later.
 
@@ -103,9 +123,9 @@ Approval happens
 
 Three parts of the system read this record:
 
-- **The SSE tail** — checks status on every poll. When it sees `completed` or `failed`, it sends a final event to the browser and closes the stream. Without this, the browser would spin forever after a crash.
-- **The worker** — reads `receive_count` to know if this is a retry and writes the new status on pickup.
-- **A failure detector** — can flip status to `failed` even if the worker crashes before it can do so itself.
+- **The SSE tail** checks status on every poll. When it sees `completed` or `failed`, it sends a final event to the browser and closes the stream. Without this, the browser would spin forever after a crash.
+- **The worker** reads `receive_count` to know if this is a retry and writes the new status on pickup.
+- **A failure detector** can flip status to `failed` even if the worker crashes before it can do so itself.
 
 ## Pickup Is A Ritual, Not A Function Call
 
@@ -123,6 +143,27 @@ When a worker receives a message, a fixed sequence runs *before* the graph does:
 Step 1 matters because the queue shows the receive count only to the current holder of the message. Copying it into durable state lets anyone (the API, a detector, a human) reason about how many attempts a run has taken after the fact.
 
 Step 6 matters because `None` is the correctness signal. The worker is not inventing a new input, and it is not receiving approval from SQS. The approval was already staged in the checkpoint before enqueue. The worker reloads the checkpoint, LangGraph drains the pending resume value, and execution continues.
+
+## One event loop per process, not per job
+
+The ritual runs inside an event loop, and that loop is where the opening bug lived. A worker that calls `asyncio.run()` per job gets a new loop for every job and closes the old one. Any async client cached across jobs is then bound to a closed loop.
+
+There are two ways out. Build a new client per job, which throws away the connection pool on every job. Or keep one loop for the life of the process, which is what we did: one process-lifetime `asyncio.Runner` (in the standard library since Python 3.11), with pooled clients drained at shutdown.
+
+```python
+runner = asyncio.Runner()          # one loop for the whole worker process
+
+def handle(message):
+    runner.run(run_job(message))   # every job shares the loop and its clients
+
+def shutdown():
+    runner.run(close_clients())
+    runner.close()
+```
+
+The fix did not stop at the runner. A weakref guard turns any reintroduced per-job `asyncio.run()` into a named error at startup, so the next person who writes it finds out before a second job runs.
+
+**Principle · Encode Lessons in Structure.** "Never call `asyncio.run()` per job" is an instruction someone will forget. A check that fails at startup does not get forgotten.
 
 ## Heartbeat On Progress, Not On A Clock
 
@@ -177,6 +218,16 @@ Per-node pending writes mean a parallel sibling that already finished is not re-
 
 For the ownership and zombie-fencing mechanics that keep two workers from writing the same thread, see [Step 6 · Distributed locks](./step-6-distributed-locks.md).
 
+## Retry only what never started
+
+A redelivered message is a retry of the whole run. Inside the run, each model or tool call has its own retries, and those need a rule too.
+
+Ours classified `ReadTimeout` as retryable. A call that had already spent its full 300-second timeout was replayed for another 300 seconds, and two exhausted attempts burned 600 seconds on work that had no chance of finishing faster.
+
+A `ReadTimeout` means the server accepted the request and ran out of time processing it. Retrying it sends a duplicate, with no guarantee the first copy did nothing. The fix was to retry only failures that happen before the request is sent (`ConnectError`, `ConnectTimeout`) plus rate-limit and gateway responses (`429`, `502`, `503`), with jittered exponential backoff.
+
+**Principle · Boundary Discipline.** Decide what is retryable at the transport boundary, from what the failure says about whether the request arrived, not from the exception's class name.
+
 ## Poison Pills Page A Human, Nothing Else Does
 
 A message that kills every worker must not retry forever. Cap the delivery count. On the final permitted attempt, the worker wraps execution and, on failure, flips the run-state record to `failed` with a user-visible reason. If it cannot (a hard crash), the queue moves the message to a dead-letter queue, and a depth alarm on that queue is the only path that pages an operator.
@@ -187,6 +238,8 @@ A message that kills every worker must not retry forever. Cap the delivery count
 
 Everything else in this design recovers on its own. The dead-letter queue is the deliberate exception: it is where automation stops and a human starts.
 
+**Principle · Make Operations Idempotent.** Ask "what if this runs twice?" and "what if the last run crashed at every possible point?" The pickup ritual answers both: a redelivered message reloads the same checkpoint, re-runs at most one node, and its repeated feed lines collapse on their idempotency keys.
+
 ## Guardrails
 
 - Keep truth (checkpoints) and narration (events) in separate tables
@@ -196,6 +249,8 @@ Everything else in this design recovers on its own. The dead-letter queue is the
 - Derive dedup identity from execution position, never from the ordering counter
 - Terminate streams on durable status, never on a sentinel event a crash can skip
 - Reserve paging for the dead-letter path; let every other failure self-recover
+- Keep one event loop for the life of the worker process, and fail at startup if a per-job loop comes back
+- Retry only calls that never reached the server, plus rate-limit and gateway responses
 
 ---
 
@@ -212,4 +267,4 @@ Everything else in this design recovers on its own. The dead-letter queue is the
     ??? success "Answer"
         The user should see each logical progress line once. The replayed events get new `seq` values because they are new stream records, but the same idempotency keys because they represent the same logical writes. The reader deduplicates by idempotency key and keeps `seq` only for ordering and cursor movement.
 
-*Next: [Step 7a · The event feed and idempotency](step-7a-event-feed-and-idempotency.md) — the run now survives a crash; make sure its progress frames still appear exactly once.*
+*Next: [Step 7a · The event feed and idempotency](step-7a-event-feed-and-idempotency.md). The run now survives a crash; make sure its progress frames still appear exactly once.*
