@@ -169,7 +169,7 @@ The approval decision is missing from this table on purpose. As described above,
 
 The function that decides how a write combines with the old value is called a **reducer**. LangGraph's own `MessagesState` shows both kinds side by side: its `messages` key has an append reducer (`add_messages`), so history always grows, and any key you add without a reducer is `LastValue`.
 
-**Principle · Model the Domain.** Pick a reducer instead of ad hoc mutation, and let the access pattern choose it. `step_status` is a merge because parallel branches update different plan steps in the same step of the graph. A `LastValue` there would let one branch erase another's status.
+**Principle · Model the Domain.** Pick a reducer instead of ad hoc mutation, and let the access pattern choose it. `step_status` is a merge because parallel branches update different plan steps in the same step of the graph. A `LastValue` there would fail the run with `InvalidUpdateError`, because LangGraph accepts only one write per `LastValue` key in a step.
 
 ## Turn the convention into an API
 
