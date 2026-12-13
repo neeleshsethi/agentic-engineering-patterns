@@ -4,6 +4,8 @@ summary: "Nine real bugs that returned 200 OK. Each should now feel recognizable
 
 # Capstone 1 · Nine silent failures in one agent
 
+> **Read first if new to you:** Primers 3 to 9 in [Before you start](before-you-start.md).
+
 > **Design question:** [How do I fix it for real?](ch2-designing-a-deep-agent.md#fixing-it-for-real) · **Principles:** Fix Root Causes, Attack the Premise, Exhaust the Design Space
 
 Use this as the final review exercise: a deep agent can look healthy, return `200 OK`, and still be wrong.

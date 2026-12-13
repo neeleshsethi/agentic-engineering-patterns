@@ -4,6 +4,8 @@ summary: "Replace fixed chart types and rebuild guards with one folder per chat,
 
 # Case study 3 · A chart agent that writes its own charts
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 6](primer-6-http-browsers-and-streaming.md) HTTP and streaming · [Primer 8](primer-8-storing-data.md) storing data.
+
 > **Design questions:** [Where are the boundaries, and who may write what?](ch2-designing-a-deep-agent.md#boundaries) · [When the requirements change, what do I do with the design I already have?](ch2-designing-a-deep-agent.md#when-requirements-change) · **Principles:** Redesign From First Principles, Boundary Discipline, Model the Domain
 
 [Case study 2](case-study-2-files-across-turns.md) ended with a chart pipeline held together by rules: fixed chart types, a model that *pins* a table ref to a type, a classifier that guards rebuilds, and a 3-turn window over carried rows. Each rule fixed a real bug. Together they capped what charts could be. A user could not ask for a bar-plus-line combo across two turns, change a colour, or chart an insight that needed a computed column.

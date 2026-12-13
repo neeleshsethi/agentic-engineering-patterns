@@ -4,6 +4,8 @@ summary: "Keep uploaded files straight across turns: table refs, dedup under par
 
 # Case study 2 · Files across turns
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph · [Primer 8](primer-8-storing-data.md) storing data.
+
 > **Design questions:** [What happens when two things happen at once?](ch2-designing-a-deep-agent.md#two-at-once) · [When it breaks, how do I fix it for real?](ch2-designing-a-deep-agent.md#fixing-it-for-real) · **Principles:** Make Operations Idempotent, Separate Before Serializing Shared State, Fix Root Causes
 
 [Case study 1](case-study-1-file-uploads.md) got a file from the user's disk into named, pre-parsed parts the agent can read through tools. That is the easy half. The hard half starts on turn two, when the user says *"make the revenue one a bar chart"*, or the model reads the same slide twice in parallel, or a deep run pauses for plan approval and resumes on another worker.
