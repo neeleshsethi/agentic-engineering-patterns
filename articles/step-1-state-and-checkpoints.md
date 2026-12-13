@@ -1,14 +1,14 @@
 ---
-summary: "Give the agent memory that survives one request."
+summary: "Give the agent memory that survives one request, and learn why a key you did not write still has last turn's value."
 ---
 
 # Step 1 · State and checkpoints
 
-> **Design question:** [What are the nouns and states?](ch2-designing-a-deep-agent.md#nouns-and-states) · **Principles:** Foundational Thinking, Encode Lessons in Structure
+> **Design question:** [What are the nouns and states?](ch2-designing-a-deep-agent.md#nouns-and-states) · **Principles:** Foundational Thinking, Model the Domain, Encode Lessons in Structure
 
-A user asks, "What were sales in France?" The agent answers with a confident, well-formatted report — about **Germany**. The request returned `200 OK`. No error, no retry, no log line out of place. The previous question in that conversation had been about Germany, and somehow it leaked into this turn.
+A user asks, "What were sales in France?" The agent answers with a confident, well-formatted report about **Germany**. The request returned `200 OK`. No error, no retry, no log line out of place. The previous question in that conversation had been about Germany, and somehow it leaked into this turn.
 
-This is the most common silent failure in a LangGraph agent. The node logic is fine; the bug is in how [state](glossary.md#state) carries over between turns. To see why, you have to know the one rule that governs every value your graph stores.
+The node logic is fine. The bug is in how [state](glossary.md#state) carries over between turns. To see why, you have to know the one rule that governs every value your graph stores.
 
 > Key terms ([state](glossary.md#state), [channel](glossary.md#channel), [LastValue](glossary.md#lastvalue-the-footgun), [checkpoint](glossary.md#checkpoint)) are defined once in the [Glossary](glossary.md).
 
@@ -60,6 +60,8 @@ flowchart LR
 
 The fix fits in one sentence. If a key must describe *this* turn, the caller must write it *every* turn. Everything below is how to make that discipline hard to get wrong.
 
+**Principle · Foundational Thinking.** Get the data shapes right before writing logic. Every key in the schema needs one question answered before any node reads it: when a turn does not write this key, should the old value stay?
+
 Two later wrong-country bugs look the same from outside but have different causes. In [Step 2](step-2-context-injection.md), nothing is stale: a current account default outranks the country the user just typed. In [Step 8](step-8-orchestrator-prompt.md#the-case-that-has-to-be-both), the model resolves the right country at plan time, and a default injected again after approval pulls execution back to the wrong one.
 
 ## State versus checkpoint
@@ -85,8 +87,8 @@ There is one exception to the channel model: a human resume decision is staged a
 
 You choose the rule per key. There are two you will use constantly:
 
-- **`LastValue`** — one current value. The active plan, the current raw question. New write replaces old.
-- **Reducer channels** — values that should *combine* across writes. Message history uses `add_messages` so new messages **append** instead of replacing the whole list.
+- **`LastValue`**: one current value. The active plan, the current raw question. New write replaces old.
+- **Reducer channels**: values that should *combine* across writes. Message history uses `add_messages` so new messages **append** instead of replacing the whole list.
 
 ```python
 class DeepState(TypedDict):
@@ -115,6 +117,10 @@ In the production deep agent, the main channels behaved like this:
 | `final_answer`, `source_cards`, `reported_cycle` | `LastValue` outputs | The visible report is the latest delivered report for the current evidence set. |
 
 The approval decision is missing from this table on purpose. As described above, it lives in checkpoint pending writes, and the worker drains it when the paused `interrupt()` resumes.
+
+The function that decides how a write combines with the old value is called a **reducer**. LangChain's Deep Agents keeps the same model and protects one key for you: a custom state schema has to subclass `DeepAgentState`, which keeps its built-in reducer on `messages`, so message history always appends no matter what keys you add. Every other key you add is yours to decide, and a key you add without a reducer is `LastValue`.
+
+**Principle · Model the Domain.** Pick a reducer instead of ad hoc mutation, and let the access pattern choose it. `step_status` is a merge because parallel branches update different plan steps in the same step of the graph. A `LastValue` there would let one branch erase another's status.
 
 ## Turn the convention into an API
 
@@ -158,11 +164,59 @@ graph_input = {
 
 Now the convention is an API. A reviewer checks one function instead of searching every route that starts the graph, and a forgotten key becomes impossible rather than merely unlikely.
 
+Before the factory, the rule lived in three places: a hand-built dict in one file, the channel declarations in a second, and the readers in a third ([Capstone 1](capstone-1-nine-silent-failures.md#5-a-three-file-invariant-had-no-structural-owner-and-no-error-on-violation), Bug 5). There are four places a rule like this can live, from strongest to weakest:
+
+| Where the rule lives | What catches a mistake |
+| --- | --- |
+| A type signature | The type checker, before the code runs |
+| A factory function beside the channel declarations | The factory, every time the graph starts |
+| A documented convention | A reviewer who remembers to check |
+| Tribal knowledge | Nobody, until a user reports the wrong country |
+
+The factory sits second. Its cost is small but real: every new turn-scoped key has to be added to it, and a key that someone declares and forgets to add there is back to being a convention.
+
+A different design takes the key out of saved state altogether. Deep Agents has **runtime context**: values passed with `context=` on every invoke, readable by tools, and never checkpointed. A request-only value kept there cannot go stale, because it is never saved. The price is that whatever starts or resumes the run has to supply it every time, including a worker resuming a paused run. This series keeps `user_context` in state and makes the factory write it.
+
+**Principle · Encode Lessons in Structure.** When a rule keeps being written down as an instruction, turn it into code. "Remember to write `raw_question`" became a function that cannot be called without it.
+
+## Empty is not absent
+
+The same family of bug showed up outside the graph. After each turn, the agent saved the resolved entities (country, brand, time period) as a field on the assistant message record in the database. The next turn scanned history backwards for the most recent record with that field and injected it as context.
+
+One turn reset the entities to an empty list, and the reset never landed. Three convenient lines each looked fine on their own:
+
+```python
+entity_groups = values.get("entity_groups") or None   # 1. an explicit reset [] became None
+
+if md.entity_groups:                                   # 2. None was skipped, so the reset
+    item["entity_groups"] = md.entity_groups           #    turn was saved with no field at all
+
+for msg in reversed(memory):                           # 3. the scan looked for the newest
+    groups = msg.get("entity_groups", [])              #    non-empty value, skipped the reset
+    if groups:                                         #    turn, and found an older one
+        return groups
+```
+
+`x or None` turned "the user cleared this" into "nobody set this", and every later step treated it that way. The fix moved session state out of message records into a store that is overwritten directly:
+
+```python
+state_value = values.get("session_state")
+if state_value is not None:          # None: never set, leave the previous value alone
+    store.put(session_id, state_value)   # []: an explicit reset, overwrite
+
+state_value = store.get(session_id)  # one lookup, no scan
+```
+
+This is the mirror image of the `LastValue` bug. There, a key that was not written kept its old value. Here, a key that was written as empty was treated as not written. Both come from code that does not keep "empty" and "absent" apart. [Capstone 1](capstone-1-nine-silent-failures.md#9-embedding-stateful-context-in-message-records-made-an-explicit-reset-invisible) (Bug 9) has the full trace.
+
+**Principle · Model the Domain.** Give state a structure that fits how it is read. Session state is read by key, so it belongs in a store with direct lookup, not inside message records that have to be scanned. The direct store also keeps `None` and `[]` as two different values.
+
 ## What goes wrong
 
 The problem is rarely that state is *absent*. Far more often, state exists but has the wrong **shape, lifetime, or merge semantics**. Watch for:
 
 - Treating an omitted key as if it clears prior state (the France/Germany bug).
+- Collapsing an explicit empty value into "not set" with `x or None` (the reset bug).
 - A channel that should merge but uses `LastValue`, so writes clobber each other.
 - A sticky `LastValue` channel, such as `plan`, being re-persisted on a later turn even though it was minted for an older `deep_run_id`.
 - Confusing checkpoint pending writes with ordinary state fields. The approval decision is staged beside state so a worker can resume with no input; it should not appear in `get_state().values`.
