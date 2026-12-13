@@ -84,16 +84,90 @@ Deep mode is for runs where planning, approval, attribution and durable executio
 
 **Laziness Protocol.** Make the smallest change that solves the problem, and put each repeated choice behind one source of truth. "Does this turn need a plan?" is a choice every code path could make on its own. The routing table makes it once. Reactive mode is the same principle applied to the whole system. Most questions need no plan, so they get none.
 
-**Subtract Before You Add.** Remove complexity first, then build on the simpler base, with no speculative guards beyond what the requirement needs. Deep mode has four kinds of clarification, and the obvious move is a `DeepClarificationMiddleware` to own them all. The agent has none. Each kind rides a seam that already exists:
+**Subtract Before You Add.** Remove complexity first, then build on the simpler base, with no speculative guards beyond what the requirement needs. This agent once had a middleware that held every data-source query until an uploaded file had been read. It took four review fixes: parallel calls slipped past it, it fought the budget, and a failed read lifted it. Then replays of real turns showed the agent read the file first 20 times out of 20 on its own, and the guard could not tell a question about the file from a plain request for sales data. So we deleted it. [Case study 2](case-study-2-files-across-turns.md#reversals-what-was-built-and-then-removed) tells the full story. Before you add a guard, replay real turns and check you need it.
 
-```text
-plan-gate clarification   -> submit_plan(clarification=...)
-terminal clarification    -> the turn classifier, before any todos exist
-source elicitation        -> the source client stamps is_elicitation
-"may a report be written?" -> pending_elicitation() in the exit path
+**The same question for clarifications.** Deep mode has four kinds of clarification: moments where the agent asks the user something instead of answering. The tempting design is one middleware that owns all four. Here is a sketch of what that would look like. We did not build it.
+
+??? tip "New to this? Middleware and seams"
+
+    **Middleware** is code that wraps another step and runs on every call to it, before and after. A logging middleware sees every model call, whether it cares about that call or not. A **seam** is a place where one kind of work already passes through, such as a function every plan is submitted to. Logic that belongs to that kind of work can live at its seam, and nowhere else has to know about it.
+
+    === "Python"
+
+        ```python
+        def call_model(prompt):
+            return f"answer to: {prompt}"
+
+        def with_logging(next_step):           # middleware: wraps every call
+            def wrapped(prompt):
+                print("before:", prompt)
+                result = next_step(prompt)
+                print("after:", result)
+                return result
+            return wrapped
+
+        def submit_plan(steps, clarification=None):   # seam: every plan passes here
+            card = {"steps": steps}
+            if clarification:                         # plan questions live here only
+                card["question"] = clarification
+            return card
+
+        model = with_logging(call_model)
+        model("sales in France")
+        print(submit_plan(["pull sales by market"], "Retail market or all markets?"))
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        const callModel = (prompt) => `answer to: ${prompt}`;
+
+        function withLogging(nextStep) {            // middleware: wraps every call
+          return (prompt) => {
+            console.log("before:", prompt);
+            const result = nextStep(prompt);
+            console.log("after:", result);
+            return result;
+          };
+        }
+
+        function submitPlan(steps, clarification = null) {  // seam: every plan passes here
+          const card = { steps };
+          if (clarification) card.question = clarification; // plan questions live here only
+          return card;
+        }
+
+        const model = withLogging(callModel);
+        model("sales in France");
+        console.log(submitPlan(["pull sales by market"], "Retail market or all markets?"));
+        ```
+
+```python
+class DeepClarificationMiddleware:           # the design we did not build
+    def after_model(self, state):
+        kind = self.which_kind(state)        # first, work out which of the four this is
+        if kind == "terminal":
+            ...                              # no plan yet: ask one question and stop
+        elif kind == "plan_gate":
+            ...                              # pause on interrupt() and wait for approval
+        elif kind == "source_elicitation":
+            ...                              # a source asked back: relay it, keep the plan
+        elif kind == "report_check":
+            ...                              # at exit: block the report while a question is open
 ```
 
-Each kind has a different lifetime, so one generic middleware would have had to tell them apart anyway.
+The trouble starts on the first line. To pick a branch, the middleware has to rebuild a fact that some other part of the agent already holds. Then each branch has to manage a different lifetime:
+
+| Kind | When it happens | Who already knows | What the user's next message does |
+|---|---|---|---|
+| Terminal | Before planning, no todos yet | The turn classifier | Starts planning with the missing value |
+| Plan gate | While the plan is submitted | `submit_plan(clarification=...)` | Resumes the paused `interrupt()` |
+| Source elicitation | Mid-run, after a source replies with a question | The source client, which stamps `is_elicitation` | Starts a fresh run on the same thread that re-queries only the asking step |
+| May a report be written? | At exit | `pending_elicitation()` in the exit path | Nothing; it only blocks a report while a source question is open |
+
+Four lifetimes in one class means four sets of rules a reader has to hold at once, and a fifth place that must stay in sync with the four that already know. So the agent has no clarification middleware. Each kind lives at the seam that already sees it.
+
+This is the Laziness Protocol again, applied to layers instead of choices. Don't add a layer the existing seams already cover. It is not subtraction: nothing was built and removed here.
 
 **Where you build it.** [Step 8a](step-8a-reactive-mode-prompt.md) builds reactive mode. [Step 8c](step-8c-plan-lifecycle.md) builds the turn routing.
 
