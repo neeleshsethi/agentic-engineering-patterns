@@ -81,7 +81,7 @@ send_message({"thread_id": thread_id, "run_id": run_id}, group_id=thread_id)
 
 A lost message can be re-enqueued, but a lost approval cannot be reconstructed. The queue message is deliberately tiny: a pointer plus intent. The real state, including the pending resume decision, is already in the checkpoint. A double-clicked approve produces a byte-identical message, which content-based deduplication drops.
 
-Two standard names cover this. Sending a pointer instead of the payload is the **claim check** pattern: the message says where to find the work, and storage holds the work. Writing durable state before the message is the ordering half of the **transactional outbox** pattern. A full outbox also has a relay that sends the message from the stored record, so a crash between steps 2 and 3 cannot leave a run sitting in `queued` with no message behind it.
+Two standard names cover this. Sending a pointer instead of the payload is the **claim check** pattern: the message says where to find the work, and storage holds the work. Writing durable state before the message is the ordering half of the **transactional outbox** pattern. The other half is a relay that sends the message from the stored record, so a crash between steps 2 and 3 cannot leave a run sitting in `queued` with no message behind it. This system has that half too: a run left in `queued` after a failed send is sent again.
 
 The approval decision is not written as a normal state field. It is staged into LangGraph's pending-writes area, so the paused `interrupt()` can consume it later.
 
