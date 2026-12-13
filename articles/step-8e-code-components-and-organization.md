@@ -4,6 +4,8 @@ summary: "A check has to sit where it sees every writer, and a limit has to be s
 
 # Step 8e · Code components and organization
 
+> **Read first if new to you:** [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph · [Primer 7](primer-7-processes-replicas-and-races.md) replicas and races · [Primer 9](primer-9-queues-workers-and-retries.md) queues and retries.
+
 > **Design question:** [How will the next engineer find their way?](ch2-designing-a-deep-agent.md#finding-your-way) · **Principles:** Minimize Reader Load
 
 Two bugs in this agent came from where a check sat and what a limit counted, not from wrong logic.

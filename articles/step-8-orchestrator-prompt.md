@@ -4,6 +4,8 @@ summary: "Decide which rules code enforces and which the prompt holds, check the
 
 # Step 8 · Orchestrator prompt
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph.
+
 > **Design question:** [Where are the boundaries?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Attack the Premise, Encode Lessons in Structure
 
 In this agent, a plan the human approved for Germany could produce a report about Australia, the default country in the user's profile. Nothing raised an error. The obvious fix was a few lines of code that stopped injecting the defaults once the plan was locked. That fix read a field that outlives the turn, and it would have stripped the defaults from every follow-up question on the same thread.

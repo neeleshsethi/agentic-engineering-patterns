@@ -4,6 +4,8 @@ summary: "Our worker's first job ran fine and its second died with \"Event loop 
 
 # Step 7 · Queue and worker execution
 
+> **Read first if new to you:** [Primer 5](primer-5-async-python.md) async Python · [Primer 7](primer-7-processes-replicas-and-races.md) replicas and races · [Primer 9](primer-9-queues-workers-and-retries.md) queues and retries.
+
 Our worker ran its first job perfectly. The second job died on its first model call with `Event loop is closed`.
 
 Each job called `asyncio.run()`, which creates a fresh event loop and closes it when the job ends. The HTTP client was cached so jobs could reuse its connections, but an async client belongs to the event loop that created it. On the second job, the cached client still pointed at the first job's loop, which was already closed.

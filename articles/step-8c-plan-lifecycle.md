@@ -4,6 +4,8 @@ summary: "A plan that stayed locked after its report made every later turn look 
 
 # Step 8c · Plan lifecycle
 
+> **Read first if new to you:** [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph.
+
 > **Design question:** [What are the nouns, and what states can they be in?](ch2-designing-a-deep-agent.md#nouns-and-states) · **Principles:** Model the Domain
 
 A deep plan stayed `locked` after its report was written. From then on every turn on that thread looked like a turn inside a running plan. `run_python` was refused, the exit path took the planned-turn branch, and no charts came out ([Case study 2](case-study-2-files-across-turns.md#reactive-versus-deep-one-tool-set-two-harnesses) records it). Unlocking the plan would not have fixed it. The fix gave "running" its own explicit definition, `running_plan = locked and not yet reported`.

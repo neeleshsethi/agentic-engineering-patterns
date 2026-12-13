@@ -4,6 +4,8 @@ summary: "When the agent should ask, and why the check that stops a report over 
 
 # Step 8b · Clarifications
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph.
+
 > **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Never Block on the Human
 
 The model tended to ask questions it could have answered itself. It asked "Which country did you mean?" when the country was in the conversation or in the user context attached to the message. It treated a source the user had named as something to clarify, when the user had already said which source. In deep mode each of those questions uses up the user's one look at the plan, so the prompt tells the model to ask last.

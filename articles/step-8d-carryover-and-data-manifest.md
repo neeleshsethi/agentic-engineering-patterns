@@ -4,6 +4,8 @@ summary: "Let a follow-up reuse earlier results without pasting megabytes back i
 
 # Step 8d · Carryover and the data manifest
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph.
+
 > **Design question:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Exhaust the Design Space, Guard the Context Window, Model the Domain, Fix Root Causes
 
 Two turns ago, the agent pulled sales by region (412 rows) and the online channel's share of sales. Both answers are saved in the agent's state. Now the user asks a follow-up:
