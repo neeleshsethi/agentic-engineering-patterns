@@ -1,12 +1,18 @@
 ---
-summary: "Make every progress frame appear exactly once, even after a crash and replay."
+summary: "Writing every thinking delta to the feed hit a database limit, and sharing their counter would show a checkmark twice on replay. Know each stream's shape before you persist it."
 ---
 
 # Step 7a · The event feed and idempotency
 
-> **Design question:** [What happens when it crashes halfway?](ch2-designing-a-deep-agent.md#crash-halfway) · **Principles:** Make Operations Idempotent
+> **Design question:** [What happens when it crashes halfway?](ch2-designing-a-deep-agent.md#crash-halfway) · **Principles:** Make Operations Idempotent, Model the Domain
 
-The event feed is the live activity log the user watches while a deep run executes: *Querying regional… · REGIONAL 412 rows · Querying ONLINE… · Report ready.* It is a projection of the run, streamed to the browser over Server-Sent Events. This deep dive is the companion to [Step 7 · Queue and worker execution](step-7-queue-and-worker-execution.md): that chapter gets the run *onto* a worker; this one is about making the frames it emits appear **exactly once**, even though two independent mechanisms conspire to write them twice.
+A long reasoning trace stopped a run partway through. The feed table had hit DynamoDB's write limit for a single partition. The model streamed its thinking as deltas, each delta carried the full text so far, and we wrote every one to the feed. N deltas of growing size is O(N²) bytes, all under one partition key.
+
+The same stream holds a second trap. The reader drops a replayed line by its key, and the key was built from a counter of lines per step. A replayed model call streams a different number of thinking deltas, so if the deltas share that counter, the status line and the checkmark after them get new keys on replay, and the user sees the step ticked twice.
+
+Both come from one thing that is easy to miss. **Before you write a stream to a durable feed, know its shape: whether each frame adds to the last or replaces it, and whether its count comes out the same on replay.** This page builds the feed with that in mind.
+
+The **event feed** is the live activity log the user watches while a deep run executes: *Querying regional… · REGIONAL 412 rows · Querying ONLINE… · Report ready.* It is a projection of the run, streamed to the browser over Server-Sent Events. This page is the companion to [Step 7 · Queue and worker execution](step-7-queue-and-worker-execution.md): that page gets the run *onto* a worker; this one makes the frames it emits appear **exactly once**, even though the worker may write them more than once.
 
 The safe mental model is:
 
@@ -20,6 +26,8 @@ The feed must survive both of these, and they compound:
 - **Crash-replay inside a run.** When a worker resumes from the last checkpoint, any node that had started but not yet committed **re-executes**, re-emitting the feed lines it already emitted before the crash.
 
 A naive feed that appends a row per event double-counts under both. The fix gives every row two values with deliberately opposite behavior under replay.
+
+The standard name for this is the **idempotent consumer**: delivery stays at-least-once, and the reader drops what it has already handled, so the user sees the effect of exactly-once. Kafka's idempotent producer solves a related problem with a sequence number that the broker checks. That works because a Kafka retry resends the same record with the same number. Here a replay is a new attempt that writes new rows, so the ordering number cannot double as the identity, and the identity has to come from somewhere else.
 
 ## Two Values, Opposite Jobs
 
@@ -41,10 +49,12 @@ The `agent-events` table is the one place a sequence number is a real, writer-al
 
 It works because of *which* checkpoint the id keys on. `task_id` is derived from the checkpoint the node **started from** (its input), not the one it writes:
 
-- **Crash-replay**: the same run resumes and re-runs the uncommitted node **from the same input checkpoint it started from before the crash** → **same `task_id`** → same `idem_key`. This is what makes replay idempotent.
-- **Legitimate re-iteration**: the loop runs the same node again, but now from a **newer input checkpoint** → **different `task_id`** → correctly counted as new events.
+- **Crash-replay**: the same run resumes and re-runs the uncommitted node **from the same input checkpoint it started from before the crash**. That gives the **same `task_id`**, so the same `idem_key`. This is what makes replay idempotent.
+- **Legitimate re-iteration**: the loop runs the same node again, but now from a **newer input checkpoint**. That gives a **different `task_id`**, so the events are correctly counted as new.
 
 A replay does not change the *input* checkpoint; only a real loop iteration advances it. `task_id` is the signal that separates the two.
+
+**Principle · Make Operations Idempotent.** Ask "what if this runs twice?" A key built from where the work sits in the run, not from when it ran or a random value, gives the same answer both times.
 
 ## The Writer: A Conditional-Put Fence
 
@@ -68,7 +78,7 @@ The reader is the API-side SSE generator for `GET /deep/{thread_id}/stream`. It 
 
 ```python
 cursor = int(request.headers.get("Last-Event-ID", 0))
-seen: set[str] = set()               # per-connection, in API RAM — not in the table
+seen: set[str] = set()               # per-connection, in API RAM, not in the table
 while True:
     items = event_table.query(PK=tid, seq_gt=cursor, consistent=first_pass)
     for item in items:
@@ -91,6 +101,8 @@ Two mechanisms remove duplicates, and they do different jobs:
 - **The `seen` set** (idempotency keys held per connection, in the API process's RAM) skips crash-replay duplicates that land **ahead of the cursor within one live connection**. Those re-emitted lines get *new* `seq` numbers, so the cursor alone cannot catch them; only the repeated `idem_key` can. Because the cursor advances even on a skipped row, a mid-stream reconnect pages *past* the duplicates rather than re-examining them.
 
 The durable table deliberately keeps the duplicate rows. Dedup is a presentation concern done live at read time and thrown away when the connection closes. The database never has to remember "what have I already shown this user."
+
+LangGraph's Agent Server takes a different route to a resumable stream. Its `stream_resumable` option, off by default, saves the stream's chunks so a client can rejoin a run's stream later. That stores the stream itself. This design stores curated feed lines and rebuilds the stream from them, which is what lets the reader drop replayed duplicates.
 
 Step through a crash-and-replay to see the writer climb while the reader collapses:
 
@@ -125,7 +137,7 @@ seq 7 taskC#0 → <span class="ok">show ✓ exactly-once</span></pre>
 
 The per-task counter `n` has a sharp edge. If a single node emits **two interleaved kinds of frame with different reproducibility guarantees**, they must count under **separate** namespaces.
 
-In this system one node calls a downstream reasoning model (Cortex) and streams two kinds of frame at once:
+This is the second trap from the opening. One node calls a downstream reasoning model and streams two kinds of frame at once:
 
 - **Live "thinking" deltas**: the panel filling token by token. Their *count* is non-reproducible: a replay re-calls the model and gets a different number of tokens, plus wall-clock coalescing variance.
 - **Deterministic frames**: a terminal thinking summary, a step status, a plan-tick checkmark. These *must* reproduce, because the reader dedups them by `idem_key`.
@@ -140,7 +152,7 @@ Put both on one counter and the noisy stream shifts the quiet one's indices:
 | `#5` | **status** ← | |
 | `#6` | **plan tick** ← | |
 
-The status frame is `taskB#5` on attempt 1 but `taskB#3` on the replay → a different `idem_key` → the reader cannot tell it is a repeat → the checkmark renders twice.
+The status frame is `taskB#5` on attempt 1 but `taskB#3` on the replay. That is a different `idem_key`, so the reader cannot tell it is a repeat, and the checkmark renders twice.
 
 The fix is to quarantine the non-reproducible frames under their own suffix (`"{task_id}~cs"`), so the deterministic frames keep counting from `#0` regardless of how many live deltas flew by:
 
@@ -150,9 +162,19 @@ The fix is to quarantine the non-reproducible frames under their own suffix (`"{
 | `taskB#0` | status ✓ | status ✓ |
 | `taskB#1` | plan tick ✓ | plan tick ✓ |
 
-Now `status = taskB#0` on both runs, regardless of delta count → the key reproduces → dedup works. The live deltas themselves may re-show after a replay, but they carry replace-semantics (each frame holds the full accumulated text so far), so the panel re-fills harmlessly.
+Now `status = taskB#0` on both runs, regardless of delta count. The key reproduces, so dedup works. The live deltas themselves may re-show after a replay, but they carry replace-semantics (each frame holds the full accumulated text so far), so the panel re-fills harmlessly.
 
 The rule generalizes past this one source: **a counter-derived idempotency key may only count events whose count is itself replay-stable.** Anything non-reproducible gets its own bucket.
+
+**Principle · Model the Domain.** "Live delta" and "deterministic frame" are two kinds of event with different guarantees. Giving each its own namespace in the key puts that difference in the data, where no later edit to the emitter can forget it.
+
+## Replace semantics, and why we stopped writing every delta
+
+This is the bug the page opened with. Each delta carries the *full accumulated* reasoning text so far, not the new tokens. That is **replace semantics**: the newest frame supersedes every earlier one. We persisted every delta to the feed table. N deltas, each holding everything before it, is O(N²) bytes written into one partition, and a long reasoning trace hit DynamoDB's per-partition write ceiling (about 1,000 write units a second) mid-run.
+
+The fix was to coalesce: the writer persists a live frame at most once every 2 seconds per step, and the stream to the browser stays byte-identical. Nothing is lost, because a replace-semantics frame only ever needs its latest copy.
+
+Before you decide to persist every frame or only the last, find out which semantics the stream has. An append stream (each frame adds new tokens) loses data if you drop frames. A replace stream only grows the bill if you keep them.
 
 ## What Rides The Wire
 
@@ -164,16 +186,16 @@ The reader emits `StreamEnvelope` frames. Each SSE message is an `id:` line (the
 There are eight wire types: `status`, `content`, `artifact`, `warning`, `error`, `end`, plus the deep-mode-additive `plan` and `interrupt`. A worked pair of attempts:
 
 ```text
-# Attempt 1 — one Cortex call (taskB) streams 3 live deltas, then 2 deterministic frames
+# Attempt 1: one model call (taskB) streams 3 live deltas, then 2 deterministic frames
 id: 43
-data: {"type":"artifact","data":{"artifact":"cortex_thinking","operation":"replace",
+data: {"type":"artifact","data":{"artifact":"model_thinking","operation":"replace",
        "value":["...final: in-store, online, and wholesale channels."]}}   ← taskB~cs#2 (live, terminal)
 id: 44
 data: {"type":"status","data":{"message":"REGIONAL returned 412 rows","state":"completed"}}  ← taskB#0
 id: 45
 data: {"type":"plan","data":{"plan_id":"plan-abc-1","steps":[{"id":"step-1","status":"done"}]}}  ← taskB#1
 
-# Attempt 2 — crash, replay; the node re-runs and Cortex streams only 2 deltas this time
+# Attempt 2: crash, replay; the node re-runs and the model streams only 2 deltas this time
 id: 58 ...artifact... ← taskB~cs#0 (live, NEW seq)
 id: 59 ...artifact... ← taskB~cs#1 (live, NEW seq)
 id: 60 {"type":"status",...}  ← taskB#0  (SAME idem_key as seq 44)
@@ -200,4 +222,5 @@ All three rest on the same principle: **identity is deterministic** (`idem_key`,
 - **Derive the identity from execution position, never from wall-clock or random.** The scheme fails the moment `idem_key` stops reproducing on replay.
 - **Keep the durable log duplicate-tolerant.** Dedup lives at read time, per connection. The table's job is to be an append-only, fenced, ordered log.
 - **Isolate any stream whose event count is non-reproducible.** Give it its own counter namespace so it cannot shift a deterministic stream's keys.
+- **Know whether a stream appends or replaces before you persist it.** Persisting every frame of a replace stream is quadratic.
 - **Terminate on run status, not on a sentinel event.** A crashed worker never writes "done"; a detector flips run-state to `failed` so the reader can end the stream.
