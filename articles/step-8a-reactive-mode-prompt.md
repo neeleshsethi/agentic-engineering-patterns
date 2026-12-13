@@ -4,6 +4,8 @@ summary: "Reactive mode, the one-pass contrast case, and why two modes over one 
 
 # Step 8a · Reactive mode and its prompt
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph.
+
 > **Design question:** [Do I need a deep agent at all?](ch2-designing-a-deep-agent.md#do-you-need-a-deep-agent) · **Principles:** Laziness Protocol
 
 A user uploaded a slide deck in deep mode and asked the agent to reproduce each slide. The answer came back as markdown tables with no charts. Reactive mode already drew charts from a turn's file tables. Deep mode's exit node, the code that writes the final answer, had its own report code, and that code drew no charts on a turn with no plan. The fix was to run reactive mode's chart assembly over the turn's file tables ([Case study 2](case-study-2-files-across-turns.md#bug-catalog-symptom-cause-fix-lesson) lists it).

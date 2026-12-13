@@ -4,6 +4,8 @@ summary: "A lease ends without telling its holder, and our release deleted whate
 
 # Step 6 · Distributed locks
 
+> **Read first if new to you:** [Primer 7](primer-7-processes-replicas-and-races.md) replicas and races · [Primer 8](primer-8-storing-data.md) storing data · [Primer 9](primer-9-queues-workers-and-retries.md) queues and retries.
+
 Our resume claim had a 30-minute lease. When a run finished, it deleted the claim with a plain `delete_item`. Code review caught what that delete does to a run that outlived its lease.
 
 Such a run has lost its claim without knowing it. Once the lease lapses, a second request can take the slot and start its own run, so two runs already overlap. Then the first run finishes and deletes the claim it finds, which is now the second request's. The slot sits empty while the second run is still going, and a third request can walk in. Nothing logged any of it.

@@ -4,6 +4,8 @@ summary: "Writing every thinking delta to the feed hit a database limit, and sha
 
 # Step 7a · The event feed and idempotency
 
+> **Read first if new to you:** [Primer 6](primer-6-http-browsers-and-streaming.md) HTTP and streaming · [Primer 8](primer-8-storing-data.md) storing data · [Primer 9](primer-9-queues-workers-and-retries.md) queues and retries.
+
 > **Design question:** [What happens when it crashes halfway?](ch2-designing-a-deep-agent.md#crash-halfway) · **Principles:** Make Operations Idempotent, Model the Domain
 
 A long reasoning trace stopped a run partway through. The feed table had hit DynamoDB's write limit for a single partition. The model streamed its thinking as deltas, each delta carried the full text so far, and we wrote every one to the feed. N deltas of growing size is O(N²) bytes, all under one partition key.
