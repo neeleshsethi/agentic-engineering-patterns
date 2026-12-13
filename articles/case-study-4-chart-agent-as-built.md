@@ -553,4 +553,4 @@ Settled since the design: the sandbox reads and writes parquet as raw bytes (mea
     ??? success "Answer"
         With a provider answer, the planner stops at `t2.2` and the chart is `static` before any SQL runs. The backend freezes the pin's refresh for good, which is right, because a provider answer with no SQL can never be re-run. With an uploaded plan, the planner uses the upload's stored rows, runs `t4.1`'s query, and rebinds the chart to the new actuals if the columns are the same. The pin moves to the new version and stays refreshable. This is one of the places the build differs from Case study 3, where any static table froze the chart.
 
-*Next: [Case study 5 · Send now: steering a running answer](case-study-5-send-now.md) — a design for letting the user add a message to an answer that is already running.*
+*Next: [Case study 5 · Send now: steering a running answer](case-study-5-send-now.md) designs letting the user add a message to an answer that is already running.*

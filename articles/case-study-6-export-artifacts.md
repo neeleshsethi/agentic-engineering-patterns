@@ -12,29 +12,80 @@ A user gets a good answer: three charts, a table of accounts, two paragraphs of 
 
 This page designs an **export**: turn a finished answer, or a whole deep-mode report, into a polished, branded HTML page, an HTML slide deck, a PDF, or a PowerPoint file. Like [Case study 5](case-study-5-send-now.md), it is a design written before the code, after a week of comparing how other chat products produce documents.
 
-One constraint shaped everything: **the priority is adoption, not cost.** A cheaper export that nobody forwards is worth nothing. The constraint that kept that from turning reckless: **one wrong number in a forwarded deck hurts adoption more than anything else.**
+One constraint shaped everything: **the priority is adoption, ahead of cost.** A cheaper export that nobody forwards is worth nothing. The constraint that kept that from turning reckless: **one wrong number in a forwarded deck hurts adoption more than anything else.**
 
 The safe mental model is:
 
 > **The model designs the page; code supplies every number in it.** Charts and big tables go in as markers that code swaps for the real thing. The whole export runs as a background job on the existing worker, never inside the chat turn.
 
+??? tip "New to this? Markers instead of data"
+    A **marker** is a placeholder the model writes where real content belongs, such as `{{chart:c2}}`. Code swaps each marker for the real thing after the model is done, so the model never copies the content and can't change it. A second check scans the model's own words for numbers that the source never said.
+
+    === "Python"
+
+        ```python
+        import re
+
+        source = "Sales fell 12% after June, to 4.1M."
+        page = "<h2>Sales fell 2% after June</h2>{{chart:c2}}<p>Revenue reached 4.6M.</p>"
+        cards = {"c2": "<div class='chart'>chart c2, version 1</div>"}
+        MARKER = r"\{\{(?:chart|table):([\w.]+)\}\}"
+        NUMBER = r"\d+(?:\.\d+)?[%M]?"
+
+        def numbers_not_in_source(page, source):
+            words = re.sub(r"<[^>]+>", " ", re.sub(MARKER, " ", page))   # text only: no markers, no tags
+            known = set(re.findall(NUMBER, source))                       # whole numbers, not pieces of them
+            return [n for n in re.findall(NUMBER, words) if n not in known]
+
+        def fill(page):
+            return re.sub(MARKER, lambda m: cards[m.group(1)], page)
+
+        print(numbers_not_in_source(page, source))
+        print(fill(page))
+        ```
+
+        This prints `['2%', '4.6M']`, then the page with the real chart card where the marker was. `2%` is caught even though "12%" contains it, because the check compares whole numbers. Run the check before the swap, or the chart card's own text gets checked too. A real check also has to treat "4.1M", "4.1 million" and a decimal comma as the same number.
+
+    === "JavaScript"
+
+        ```javascript
+        const source = "Sales fell 12% after June, to 4.1M.";
+        const page = "<h2>Sales fell 2% after June</h2>{{chart:c2}}<p>Revenue reached 4.6M.</p>";
+        const cards = { c2: "<div class='chart'>chart c2, version 1</div>" };
+        const MARKER = /\{\{(?:chart|table):([\w.]+)\}\}/g;
+        const NUMBER = /\d+(?:\.\d+)?[%M]?/g;
+
+        function numbersNotInSource(page, source) {
+          const words = page.replace(MARKER, " ").replace(/<[^>]+>/g, " ");   // text only
+          const known = new Set(source.match(NUMBER) || []);                  // whole numbers
+          return (words.match(NUMBER) || []).filter((n) => !known.has(n));
+        }
+
+        const fill = (page) => page.replace(MARKER, (_, id) => cards[id]);
+
+        console.log(numbersNotInSource(page, source));
+        console.log(fill(page));
+        ```
+
+        This prints `[ '2%', '4.6M' ]`, then the filled page.
+
 ## Nine decisions
 
 | # | Decision | Why |
 | --- | --- | --- |
-| 1 | The artifact is the whole answer or report, not a single chart. | That is what users want to share. |
-| 2 | An LLM writes the HTML from the final answer or report, not a code template. | Design quality drives adoption. |
+| 1 | The artifact is the whole answer or report, never a single chart. | That is what users want to share. |
+| 2 | An LLM writes the HTML from the final answer or report. No code template. | Design quality drives adoption. |
 | 3 | Charts and large tables go in as **markers** (`{{chart:ID}}`, `{{table:ID}}`). Code swaps in the real chart card or the stored rows. | The model never sees chart data, so it can't redraw a chart correctly. Retyping big tables is slow ([Case study 4](case-study-4-chart-agent-as-built.md#why-the-old-chart-agent-was-slow)). |
-| 4 | A code check on numbers runs after generation. Every number in the page must appear in the source answer. A mismatch is logged and the page is still shown. | Measure first. Delete the check if it never fires; gate on it if it does. |
+| 4 | A code check on numbers runs after generation. Every number in the page must appear in the source answer. A mismatch is logged, sent back for one repair round, and the page is shown either way. | Measure first. Delete the check if it never fires; gate on it if it does. |
 | 5 | The brand goes in the system prompt, plus a fixed `<head>` written by code. | A brand "skill" is just text and files. No agent is needed to load it. |
 | 6 | No third-party slide tool. The LLM writes slides as HTML too. | A tool would need patching (CDN loading, chart rendering, global state) and would earn little. |
 | 7 | Not a tool call, and not a subagent. A **background job** that runs after the answer is finished. | A tool call would make the chat model retype the answer. A subagent loop isn't needed for one transform. |
-| 8 | The best model at high effort, plus a screenshot self-review, up to 2 rounds. | Adoption is the priority, not cost. |
+| 8 | The best model at high effort, plus a screenshot self-review, up to 2 rounds. | Adoption comes ahead of cost. |
 | 9 | PowerPoint ships in v1, built with python-pptx in the `run_python` sandbox on the company template. | That is where business users live. |
 
-Three of these go against the obvious choice, and they are the ones worth arguing in a design review.
+Three of these go against the obvious choice.
 
-**A template is the obvious choice for decision 2.** It is cheap, fast and deterministic. But a template gives every answer the same layout, and the comparison of other products made it clear that layout quality is what makes people forward a document. So the model writes the page. Code keeps the parts that must not vary: the `<head>`, fonts, CSS variables, the logo, the numbers.
+**A template is the obvious choice for decision 2.** It is cheap, fast and deterministic. But a template gives every answer the same layout, and the comparison of other products suggested that layout quality is what makes people forward a document. That is a belief the prototype below has to test. So the model writes the page. Code keeps the parts that must not vary: the `<head>`, fonts, CSS variables, the logo, the numbers.
 
 **A tool call is the obvious choice for decision 7.** *"Prepare a presentation"* sounds like something the chat agent should do. But a tool call means the chat model writes the export inside its own turn, retyping the answer it just wrote, while the user waits. A background job reads the stored answer, and the chat stays usable.
 
@@ -73,7 +124,7 @@ Step through one export:
   <div class="scrubber-stage">
     <div class="scrubber-step">
       <span class="scrubber-time">1 · the request</span>
-      <div class="scrubber-caption">The user says "prepare a presentation". The chat agent calls a cheap tool that only enqueues a job. The payload is IDs, never content: SQS caps a message at 256 KB, and the worker reads the answer from storage anyway.</div>
+      <div class="scrubber-caption">The user says "prepare a presentation". The chat agent calls a cheap tool that only enqueues a job. The payload is IDs, never content: queue messages have a size cap, and the worker reads the answer from storage anyway.</div>
       <pre class="scrubber-item">enqueue_export(chat_id, turn_ids=[4], format="deck")   <span class="ok">← a few hundred bytes</span>
 chat: "I'm preparing the deck; it'll appear here when ready."</pre>
     </div>
@@ -94,7 +145,7 @@ chat: "I'm preparing the deck; it'll appear here when ready."</pre>
       <span class="scrubber-time">4 · check</span>
       <div class="scrubber-caption">Code checks every marker resolves, every number in the page appears in the source answer, and the brand rules hold. Errors go back to the model for one repair round.</div>
       <pre class="scrubber-item">markers: c2 ✓ t4.1 ✓
-numbers: "12%" in source ✓   "€4.6M" in source ✗   <span class="warn">← logged, sent back for one repair</span></pre>
+numbers: "12%" in source ✓   "4.6M" in source ✗   <span class="warn">← logged, sent back for one repair</span></pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">5 · review</span>
@@ -129,13 +180,13 @@ status: done   <span class="ok">← "Open as report" appears in chat</span></pre
 | PowerPoint | The model writes python-pptx code in the `run_python` sandbox, on the company template |
 | PDF | A headless browser prints the page |
 
-PowerPoint and HTML are two pipelines, not one. PowerPoint needs the sandbox and chart *images*; HTML embeds live chart cards. Plan for both.
+PowerPoint and HTML are two pipelines. PowerPoint runs in the sandbox and, in this design, takes chart *images*; HTML embeds live chart cards. (python-pptx can also build native, editable charts from rows; this design doesn't use them yet.) The headless-browser review can't open a .pptx, so the PowerPoint path needs its own render check. Plan for both.
 
 ## What already exists, and what's missing
 
 The chart agent from [Case study 4](case-study-4-chart-agent-as-built.md) already does most of the hard parts. Each card is served with a sandboxed iframe and a strict CSP, data goes in by reference when the page is served, and a headless browser screenshot runs as a self-check. The deep-run stack already has an SQS queue, a dead-letter queue and a worker service ([Step 7](step-7-queue-and-worker-execution.md)).
 
-The gaps were all small and all real:
+Four gaps:
 
 - Deep reports are markdown only, and the report prompt forbids HTML. Keep that rule: the artifact is a separate step.
 - The `run_python` sandbox drops `.html`, `.pdf` and `.pptx` output. It needs to return those files to storage.
@@ -153,17 +204,17 @@ The first diagram for this feature had the right overall flow: an async job, the
 5. **Reuse the existing queue and worker.** Jobs must be safe to retry, keyed on `chat_id + turn_ids + format`.
 6. **Show HTML in the in-app panel through the CSP route.** Serve downloads with `Content-Disposition: attachment`. Never open model-written HTML straight from object storage.
 7. **Check the owner on every download.** Exports get forwarded; a link must not be a key.
-8. **PowerPoint and HTML are two pipelines.** PowerPoint needs the sandbox and chart images, and the headless browser currently lives in the API task, not the worker.
+8. **PowerPoint and HTML are two pipelines.** PowerPoint runs in the sandbox with chart images, and the headless browser currently lives in the API task, not the worker.
 9. **Spell out "validate and fix":** markers, numbers, brand, render check, one repair.
 10. **Trace the job,** linked to the chat session.
 
 ## Patterns borrowed from persistent-agent designs
 
-v1 takes four ideas from published guidance on long-running agents:
+v1 takes four ideas that are common in designs for long-running agents:
 
-- **Background run.** The agent stays available while the job runs. Here that is the existing queue and worker, not a hosted agent server.
+- **Background run.** The agent stays available while the job runs. Here that is the existing queue and worker; no hosted agent server is needed.
 - **Decoupled streaming.** Progress events are stored against the job id, so the client can reconnect from any tab.
-- **Durable execution.** A checkpointed graph, so a deploy's `SIGTERM` resumes at the current step instead of starting over. Deep runs have already been lost this way, before they had a checkpointer.
+- **Durable execution.** A checkpointed graph, so after a deploy's `SIGTERM` the job restarts at the step it was in, instead of from the beginning. That step runs again from its start, so a generate call that was cut off is paid for twice. Deep runs have already been lost this way, before they had a checkpointer.
 - **Deterministic checks as middleware:** markers, numbers, brand.
 
 Planned for v2, as adoption boosters: **user-scoped memory** of export preferences ("always PowerPoint", "executive summary first"; brand rules stay organisation-scoped and read-only); **scheduled refresh** ("every Monday": re-run the queries under the user's *current* access, save a new version, notify, with a clear stop link); and **steering mid-job**, reusing the queue rows from [Case study 5](case-study-5-send-now.md).
@@ -185,7 +236,9 @@ Planned for v2, as adoption boosters: **user-scoped memory** of export preferenc
 | **Evals** | 10–15 real answers and reports across languages and sizes. Code checks plus an LLM judge for design; rerun on every prompt or model change. |
 | **Alarms and capacity** | Failure rate, latency and dead-letter depth, alarming to someone who reads them. Cap concurrent jobs so exports don't starve deep runs on the shared worker. |
 
-Row six is the one teams miss. Inside the app, every read goes through the user's access grant. A downloaded PDF has no grant. It goes wherever email goes. An export feature turns access-controlled data into a file, so the controls that remain are the ones you stamp into the file and the logs you keep.
+Row six matters most for an export. Inside the app, every read goes through the user's access grant. A downloaded PDF has no grant. It goes wherever email goes. An export feature turns access-controlled data into a file, so the controls that remain are the ones you stamp into the file and the logs you keep.
+
+**Principle · Boundary Discipline.** Model-written HTML reaches a browser through one route that sandboxes it, and a file leaves the app through one download path that checks the owner and logs it. Each rule sits at the one crossing every export passes through, so no page or link can skip it.
 
 ## Next step: a prototype
 
@@ -196,9 +249,11 @@ Row six is the one teams miss. Inside the app, every read goes through the user'
 
 Build the prototype as the checkpointed export graph, so it carries into production instead of being thrown away.
 
+**Principle · Prove It Works.** The design rests on a belief that a model can lay out a deck well enough that people forward it. The prototype tests that belief on real reports before the pipeline is built, and the number check never blocks a page until its firing rate says whether to gate.
+
 **What it costs.** A top-tier model at high effort, plus up to two screenshot-review rounds, per export, and automatic exports for every deep report and every quick answer with a chart. That is a deliberate spend on adoption, and the capacity cap keeps it from starving deep runs. The number check is logged rather than enforced in v1, so a wrong number can still reach a page until the data says to gate. And two pipelines (HTML and PowerPoint) are two things to test on every change.
 
-**Names for it.** **Asynchronous job processing** with **durable execution**. **Placeholder substitution** (markers) so generated content can't corrupt data. **LLM-as-designer, code-as-guarantor.** **Self-critique with visual feedback**, a bounded **generate–review loop**. **Provenance stamping.** **Data loss prevention** for anything that leaves the app as a file.
+**Names for it.** **Asynchronous job processing** with **durable execution**. **Placeholder substitution** for the markers. **Self-critique with visual feedback**, bounded to two rounds. **Data loss prevention** for anything that leaves the app as a file.
 
 **Principle · Experience First.** The design spends money where the user notices (layout quality, polish, a deck in the format they live in) and saves nothing there. It is strict about numbers because a wrong one is the experience failure that ends adoption.
 
@@ -225,4 +280,4 @@ Build the prototype as the checkpointed export graph, so it carries into product
     **A product manager asks for the export to happen inside the chat turn, as a tool call, "so the user sees it immediately". What do you say?**
 
     ??? success "Answer"
-        The user would see it later, not sooner. A tool call means the chat model writes the whole deck inside its own turn, retyping the answer it just wrote, and with self-review that is minutes of the chat blocked. The answer streams first and the export arrives as a card when it's ready, so the user reads the answer while the deck builds. The tool call also loses durability: a deploy mid-export kills it, where the checkpointed job resumes. Offer what the PM actually wants instead: an "Open as report" card that appears automatically, plus progress events the user can watch.
+        The user would see it later. A tool call means the chat model writes the whole deck inside its own turn, retyping the answer it just wrote, and with self-review that is minutes of the chat blocked. The answer streams first and the export arrives as a card when it's ready, so the user reads the answer while the deck builds. The tool call also loses durability: a deploy mid-export kills it, where the checkpointed job resumes. Offer what the PM actually wants instead: an "Open as report" card that appears automatically, plus progress events the user can watch.

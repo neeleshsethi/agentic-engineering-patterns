@@ -10,13 +10,53 @@ summary: "Let a user add a message to an answer that is already running. Four ob
 
 A user asks *"Sales for Brand X in 2024."* While the data fetch runs, they type *"also split by region"*. Today that second message waits in a queue as a grey bubble, and runs after the first answer finishes. The user gets two answers one after the other, and the first one is already out of date by the time they read it.
 
-**Send now** puts a button on the waiting bubble. Clicking it adds the message to the answer that is already running, so the user gets one answer covering both asks. If it is too late to join, the message simply runs next, as it does today. No message is ever lost or answered twice.
+**Send now** puts a button on the waiting bubble. Clicking it adds the message to the answer that is already running, so the user gets one answer covering both asks. If it is too late to join, the message simply runs next, as it does today. The aim is that no message is lost or answered twice; two cases where the first draft of this design misses that aim are under [Still open](#still-open).
 
 This page is a design, written before any code. It is useful for the same reason [Case study 3](case-study-3-chart-agent.md) was: every obvious way to build this feature is wrong in a way you can name, and naming them is most of the design.
 
 The safe mental model is:
 
-> A steer is a **new message, not an edit**. It lives in the shared queue table, not in server memory. The running loop **claims** it with a conditional write, just before its next model call, and never between a tool call and its result.
+> A steer is a **new message**; nothing the model already acted on is edited. It lives in the shared queue table, where every server can see it. The running loop **claims** it with a conditional write, just before its next model call, and never between a tool call and its result.
+
+??? tip "New to this? Claiming a row with a conditional write"
+    A **conditional write** changes a row only if a condition still holds when the write happens, and the database checks and writes as one step. Two servers that try to claim the same row both send the same write; one condition passes, the other fails. The failure isn't an error. It means someone else took it. Checking in your own code first and then writing is two steps, and both servers can pass the check before either writes.
+
+    === "Python"
+
+        ```python
+        import threading
+
+        table = {"MSG#a1": {"status": "queued"}}
+        db_step = threading.Lock()   # stands in for the database doing check and write as one step
+
+        def claim(key):
+            with db_step:
+                if table[key]["status"] != "queued":
+                    return False          # someone else claimed it: a normal outcome
+                table[key]["status"] = "placed"
+                return True
+
+        print(claim("MSG#a1"), claim("MSG#a1"), table["MSG#a1"]["status"])
+        ```
+
+        This prints `True False placed`. The second claim, from a replay or another server, adds nothing.
+
+    === "JavaScript"
+
+        ```javascript
+        const table = { "MSG#a1": { status: "queued" } };
+
+        // In the real system the database runs this check and write as one step.
+        function claim(key) {
+          if (table[key].status !== "queued") return false;   // someone else claimed it
+          table[key].status = "placed";
+          return true;
+        }
+
+        console.log(claim("MSG#a1"), claim("MSG#a1"), table["MSG#a1"].status);
+        ```
+
+        This prints `true false placed`.
 
 ## What already exists
 
@@ -34,7 +74,7 @@ The quick answer is an agent loop with middleware:
 think (model call) → fetch data (tool call) → think → … → think → write the answer
 ```
 
-Middleware runs at fixed points of that loop. The quick agent already has several (a data-call budget, the carried-data manifest from [Step 8d](step-8d-carryover-and-data-manifest.md), the turn files from [Capstone 3](capstone-3-pull-dont-push.md)). Send now plugs into one point: **just before every think step** (`abefore_model`), the same hook a deadline middleware uses.
+Middleware runs at fixed points of that loop. The quick agent already has a few, described in [Capstone 3](capstone-3-pull-dont-push.md): the call cap, the turn-start rule, and the blocks of carried data and earlier turns put in front of the question before each call. Send now plugs into one point: **just before every think step** (`abefore_model`), the same hook the call cap uses.
 
 ## Four designs that don't work
 
@@ -43,7 +83,7 @@ Start here. Each one is what you'd build first.
 | Obvious design | Why it fails |
 | --- | --- |
 | **Glue the text onto the original question.** | It rewrites a question the model already acted on. It breaks history, and it changes text already sent to the model and the screen. |
-| **Cancel the running turn and restart with both questions.** | It throws away the finished data fetch. The deepagents maintainers rejected this approach for the same reason. |
+| **Cancel the running turn and restart with both questions.** | It throws away the finished data fetch, and the user waits for it again. |
 | **Write the message into the running thread's state from the API.** | The running loop never sees a write it didn't make, and the message can land on an orphaned branch of the checkpoint. |
 | **Keep steer requests in server memory.** | The app runs many workers across several tasks. The click and the running turn are often on different servers. |
 
@@ -76,6 +116,7 @@ sequenceDiagram
 
 ```python
 async def abefore_model(self, state, runtime):
+    chat_id, lease = runtime.context.chat_id, runtime.context.lease   # this run's chat and lease
     rows = waiting_for_this_turn(chat_id)              # deliver=this_turn, status queued
     claimed = [r for r in rows if claim(r, lease)]     # conditional write: only if still queued
     if not claimed:
@@ -87,12 +128,16 @@ async def abefore_model(self, state, runtime):
     }
 ```
 
+This is a sketch. `steer_consumed` has to be declared in the middleware's state schema with a reducer that appends, or the update fails or overwrites the list. The table calls should be async, so they don't block the server's event loop.
+
 Four rules sit inside that function:
 
-- **Where the message lands.** After the tool results, never between "the model calls a tool" and that tool's result. Model APIs reject that order. The hook fires only after every tool in the round has finished, so the order is always valid.
-- **A new message, not an edit.** The original question is never rewritten. The model already acted on it, and what was already streamed must not change.
-- **Claimed once.** The claim is a conditional write on `status = queued`, the same pattern `claim_oldest` uses. A crash and replay, or two servers racing, can't add the message twice. `steer_consumed` on the state records what was added.
+- **Where the message lands.** After the tool results, never between "the model calls a tool" and that tool's result. Model APIs reject that order. The hook fires only after every tool in the round has finished, so the order is always valid. It also fires before the very first think step, where a steer simply sits after the original question.
+- **A new message.** The original question is never rewritten. The model already acted on it, and what was already streamed must not change.
+- **Claimed once.** The claim is a conditional write on `status = queued`, the same pattern `claim_oldest` uses. Two servers racing, or a crash and replay, can't add the message twice. (A crash can still drop it; see [Still open](#still-open).) `steer_consumed` on the state records what was added.
 - **The history row.** The claim writes the user-history row in the same transaction, with `steered: true` and a timestamp after the original question. The answer row is saved later, so history sorts as question, steered question, answer.
+
+**Principle · Make Operations Idempotent.** A crash replay and a second server both run the same claim. The conditional write makes the second run add nothing, and reusing the `request_id` makes a second click update the row instead of adding one.
 
 What the model sees:
 
@@ -150,9 +195,11 @@ queue: MSG#…b2  deliver=this_turn  status=queued   <span class="warn">← uncl
   </div>
 </div>
 
-**4 · Turn slicing: the bug you would ship.** Several parts of the code find "where this turn starts" by looking for the latest user message. A steered message looks like a new turn. Without a fix it would silently reset the data-call budget and drop carried data mid-turn. One helper treats a steered `HumanMessage` as part of the turn before it, and every turn-start lookup must use it: the data-call budget, the streaming question id, turn start, carryover, held data, and the follow-up refresh, which picks "the question" as the latest user row before an answer. With a steer, that row would be only *"also split by region"*. It must join the original question with its steered rows.
+**4 · Turn slicing: the bug you would ship.** Several parts of the code find "where this turn starts" by looking for the latest user message. A steered message looks like a new turn. Without a fix it would silently reset the call cap and drop carried data mid-turn, and the carried-data block would move in front of *"also split by region"*. One helper treats a steered `HumanMessage` as part of the turn before it, and every turn-start lookup must use it: the call cap, the streaming question id, turn start, carryover, held data, and the follow-up refresh, which picks "the question" as the latest user row before an answer. With a steer, that row would be only *"also split by region"*. It must join the original question with its steered rows.
 
-The way to find them all is mechanical: list every `isinstance(..., HumanMessage)` in the codebase and cover each one with a test. This is the [Model the Domain](ch2-designing-a-deep-agent.md#nouns-and-states) failure in miniature. The code had "a turn starts at the latest user message" as an unwritten assumption in six places, and a new kind of user message breaks all six.
+To find them, list every `isinstance(..., HumanMessage)` in the codebase, and every check of a message's type or role, front end and back end. Cover each with a test, then make the helper the only way to ask where a turn starts. This is the [Model the Domain](ch2-designing-a-deep-agent.md#nouns-and-states) failure in miniature. The code had "a turn starts at the latest user message" as an unwritten assumption in six places, and a new kind of user message breaks all six.
+
+**Principle · Model the Domain.** "The turn" was never a thing in the code, only a guess at where it starts, repeated in six backend places and two frontend ones. One helper gives it one definition, so the next new kind of message has one place to be taught.
 
 **5 · Turn end.** Any `this_turn` row nobody claimed flips back to `after_turn`. This is the "too late" path. It happens when the click comes after the last think step: during answer writing, or on a turn that made no data call. Measured on 196 production quick turns over 14 days, 31% made no tool call, and answer writing after the last tool took a median of 24 seconds. Over a typical turn there is room to join for about half its length.
 
@@ -187,21 +234,23 @@ Both are the frontend copy of the turn-slicing bug. Any code that assumes *one u
 
 ## Still open
 
+- **A crash between the claim and the checkpoint.** The claim is saved in the table before the graph saves its new state. If the server dies between the two, the replay runs the hook again, the claim fails because the row is already placed, and the message is added zero times. One fix is to record which run claimed the row and, on every hook call, add any row this run placed that `steer_consumed` doesn't list yet. The same gap means `steer_applied` can reach the browser for a message the turn never kept.
+- **Tying a steer to one turn.** The send marks the row `this_turn` without saying which turn. A click that lands just after the turn-end flip leaves a `this_turn` row with no running turn, and the next turn could pick it up as part of a different question. The send and the turn-end flip both need to name the turn they mean.
 - **A framing line.** Should the steered message carry a short prefix such as *"Sent while you were working. Answer this together with the earlier question."*? A live A/B decides. It must not flip the answer's language in a non-English chat, so the test includes one. Whichever version gives one combined answer more reliably wins.
 
 ## How it will be checked
 
 - **Unit tests:** a steer before the tool round ends, a steer after the last tool, the data-call budget unchanged by a steer, the call cap, and a crash replay that doesn't add the message twice.
-- **Live lanes, backend:** no steer (regression), steer during the data fetch, steer during answer writing, a no-tool turn, two steers, steer then Stop, the next turn after a steered turn, history shows the steered question once, a Korean steer stays Korean, and the trace shows the injected message before the second model call.
+- **Live lanes, backend:** no steer (regression), steer during the data fetch, steer during answer writing, a no-tool turn, two steers, steer then Stop, the next turn after a steered turn, history shows the steered question once, a non-English steer stays in its language, and the trace shows the injected message before the second model call.
 - **Live lanes, frontend:** queue only (regression), Send now during the fetch, during writing, on the second of two bubbles, then Stop, reload, two tabs, keyboard, phone width, and the button hidden on deep runs.
 - **Added after reading the history code:** reload after steering with the same text as the original; the original question has a file attached; a follow-up or refresh after a steered turn sees both questions.
 - **Performance:** a turn with no steer stays within 5% of today. A steered turn is no slower than the same two asks queued. Click to `steer_applied` on screen stays under 500 ms at p50.
 
-**What it costs.** One extra read of the queue table before every think step of every quick turn, steered or not. That is why the no-steer regression budget exists. The turn-slicing rule touches six backend call sites and two frontend ones, and any future code that finds "the latest user message" has to know about steers. And a steer can only join at a think step: during answer writing, which is often half of a turn, it always falls back to the queue.
+**What it costs.** One extra read of the queue table before every think step of every quick turn, steered or not. That is why the no-steer regression budget exists. The turn-slicing rule touches six backend call sites and two frontend ones, and any future code that finds "the latest user message" has to know about steers. And a steer can only join at a think step: during answer writing, a median of 24 seconds, it always falls back to the queue, as it does on the 31% of turns with no data call.
 
-**Names for it.** **Mid-run steering**, also called **interrupt-and-inject** or **human-in-the-loop input during execution**. The claim is a **compare-and-set** on a shared row, which makes the injection **exactly-once in effect** across retries and servers. Updating the row by `request_id` instead of adding one is an **idempotency key**.
+**Names for it.** **Mid-run steering**, also called **interrupt-and-inject** or **human-in-the-loop input during execution**. The claim is a **compare-and-set** on a shared row, which makes the claim **at most once** across retries and servers. Exactly once also needs the claim tied to the checkpoint, as Still open describes. Updating the row by `request_id` instead of adding one is an **idempotency key**.
 
-**Principle · Separate Before Serializing Shared State.** The click and the running turn are two actors that may be on different machines. The design gives them one shared row and one conditional write, and nothing else they both touch.
+**Principle · Separate Before Serializing Shared State.** The click and the running turn may be on different machines. The design gives them one shared row and one conditional write, and nothing else they both touch.
 
 ## Review checklist
 
@@ -226,6 +275,6 @@ Both are the frontend copy of the turn-slicing bug. Any code that assumes *one u
     **A teammate proposes a simpler claim: read the row, check `status == "queued"` in Python, then write `status = "placed"`. What goes wrong, and when?**
 
     ??? success "Answer"
-        It is read-then-write, so two actors can both read `queued` before either writes. That happens when a replay starts while the first attempt is still running (a worker that was presumed dead but wasn't), or when two servers check the same chat's queue at once. Both pass the check, both add the message, and the model sees "also split by region" twice. The claim must be one conditional write: `update … condition status = :queued`. A failed condition is a normal outcome meaning someone else took it, as in [Bridge · DynamoDB conditional writes and SQS](bridge-dynamodb-and-sqs.md).
+        It is read-then-write, so two actors can both read `queued` before either writes. That happens when a replay starts while the first attempt is still running (a worker that was presumed dead but wasn't), or when two servers check the same chat's queue at once. Both pass the check, both add the message, and the model sees "also split by region" twice. The claim must be one conditional write: `update … condition status = :queued`. A failed condition is a normal outcome meaning someone else took it, as in [Bridge · DynamoDB conditional writes and SQS](bridge-dynamodb-and-sqs.md). Because this claim also writes the history row in the same transaction, DynamoDB reports the failure as a cancelled transaction whose reason is `ConditionalCheckFailed`, so catch that.
 
-*Next: [Case study 6 · Exporting an answer as a shareable artifact](case-study-6-export-artifacts.md) — a design for turning a finished answer into a branded page, deck or PowerPoint, built as a background job.*
+*Next: [Case study 6 · Exporting an answer as a shareable artifact](case-study-6-export-artifacts.md) designs turning a finished answer into a branded page, deck or PowerPoint, built as a background job.*
