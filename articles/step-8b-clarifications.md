@@ -1,31 +1,31 @@
 ---
-summary: "Handle ask-back turns without confusing source elicitation with plan approval."
+summary: "When the agent should ask, and why the check that stops a report over an open question has to read the right record."
 ---
 
 # Step 8b · Clarifications
 
-> **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Never Block on the Human, Laziness Protocol
+> **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Never Block on the Human
 
-A clarification is any turn where the system asks the user something instead of writing the final answer. In a deep agent, a clarification changes which graph path runs, which state is carried, whether a report may be written, and whether the next user message resumes an interrupt or starts a fresh invocation.
+The model tended to ask questions it could have answered itself. It asked "Which country did you mean?" when the country was in the conversation or in the user context attached to the message. It treated a source the user had named as something to clarify, when the user had already said which source. In deep mode each of those questions uses up the user's one look at the plan, so the prompt tells the model to ask last.
 
-The safe mental model is:
+Asking less has its own failure. [Chapter 2](ch2-designing-a-deep-agent.md#what-done-means) describes an evaluation where the non-pass rate fell sharply and looked like a win. When the shared cases were compared one by one, clarifying questions had almost disappeared and confident wrong answers had gone up. The agent had traded questions for confident errors, and the metric counted that as progress. The prompt's answer is a middle path. When the model is unsure, it does not stop and it does not guess quietly. It plans under an assumption and shows that assumption on the plan card.
 
-> Clarification is control flow. The wording is prompt work; the pause semantics are code.
+That covers the questions the agent chooses to ask. A source can also ask a question back in the middle of research, and then the risk is a report written over a question nobody answered. Whether that report may be written is a fact code can check, and most of this page is about one small part of that check that is easy to get wrong, which is how the code decides a question is still open.
 
-## The Four Clarification Shapes
+> Terms used below ([`interrupt()`](glossary.md#interrupt), [resume](glossary.md#resume-commandresume), [middleware](glossary.md#middleware), [gate](glossary.md#gate)) are in the [Glossary](glossary.md).
 
-| Type | When | Detector | User sees | What continues |
-|---|---|---|---|---|
-| Plan-gate clarification | During plan submission | `submit_plan(clarification=...)` | Plan card plus one assumption or question | The approval/refine gate. |
-| Terminal clarification | Before planning | The turn is classified as non-reportable because an entity or metric has no safe default | One question, no plan | The next user turn starts planning with the missing information. |
-| Source elicitation | Mid-retrieval | A source result is marked `is_elicitation` | The source's question, relayed by the agent | The next user turn re-queries only the asking step. |
-| Zero-retrieval guard | At exit | No current-cycle results, or the evidence set was already reported | Conversation text, not a report | The exit path refuses to write a report over nothing. |
+## When the agent asks
 
-The mistake is treating all four as the same kind of pause. Only the plan gate is a LangGraph `interrupt()`. Source elicitation looks like a pause to the user, but the graph run has completed normally.
+The orchestrator prompt sets an order. Resolve entities from the question, then from earlier turns, then from the user context block, and ask only when all three fail. Two more rules cut out questions that should never be asked:
 
-## Plan-Gate Clarification
+| Situation | What the prompt tells the model |
+|---|---|
+| The country or brand is missing but the conversation or user context has it | Fill it in. Do not ask. |
+| The user named a source | Route to that source. There is nothing to clarify. |
+| Two sources report the same metric at different grains, and the question does not say which | Plan the most standard reading and state the assumption as a one-line question on the plan card. |
+| A required entity or metric has no safe default | Ask one question before writing any plan. |
 
-Plan-gate clarification happens while the model is proposing a plan. It is useful when the plan can proceed under a visible assumption, but the human should see that assumption before approving.
+The third row is the middle path. The model writes the plan under a stated assumption, and the question rides on the plan card the user was going to see anyway:
 
 ```text
 User: "Compare sales performance across available sources."
@@ -35,141 +35,202 @@ Plan card:
   Step 2: Pull sales by channel from SOURCE_B
 
 Clarification:
-  "SOURCE_A and SOURCE_B use different market definitions. I will align on retail market unless you refine the plan."
+  "SOURCE_A and SOURCE_B use different market definitions. I will align on
+   retail market unless you refine the plan."
 ```
 
-This rides the existing approval surface. The user can approve the assumption or refine the plan. No separate clarification round-trip is needed.
+The user approves the assumption or refines the plan. A separate question round would add a second interrupt and a second HTTP request.
 
-Use this when:
+The fourth row is the only case where the agent stops for a question on its own. That question must come before `write_todos`, because a plan that still holds an unknown asks the human to approve something they cannot judge.
 
-- The ambiguity is attached to the plan itself.
-- The human can resolve it by approving or refining the plan.
-- The system should not run retrieval until the plan is accepted.
+**Principle · Never Block on the Human.** Proceed on reversible work, present the result, and save confirmation for actions that cannot be undone. A wrong assumption on the plan card costs the user one refinement, so the agent proceeds and shows it. A missing entity with no safe default would send paid research the wrong way, so that one gets a question.
 
-## Terminal Clarification
+## The four kinds of question
 
-Terminal clarification happens before any plan exists. The system has no safe default for a required entity or metric, so it asks one question and stops.
+The agent meets four kinds of question, and each lives at the seam that already sees it:
+
+- **Plan-gate question.** Passed as `submit_plan(clarification=...)`. The user's approve or refine resumes the `interrupt()`. This is the only real pause.
+- **Terminal question.** Asked before any plan exists, when an entity or metric has no safe default. The next user turn starts planning with the answer.
+- **Source elicitation.** A source asks back mid-retrieval. The next user turn re-queries only the step that asked.
+- **Zero-retrieval guard.** At exit, with no current-cycle evidence, the exit path writes conversation text instead of a report.
+
+[Chapter 2](ch2-designing-a-deep-agent.md#do-you-need-a-deep-agent) shows the single clarification middleware we considered for all four and why we did not build it.
+
+## When a source asks back
+
+A source elicitation happens after retrieval starts. One step returns data and another returns a question:
 
 ```text
-User: "Show me performance for the new product line."
-
-Agent:
-  "Which product line should I use?"
+Step 1: query promotion lift   -> returns data
+Step 2: query regional sales   -> asks "in-store or online?"
 ```
 
-Terminal clarification must happen before `write_todos`. A submitted plan should be fully determined. If the agent writes vague todos and hopes to clarify during execution, the plan approval loses meaning: the human approved a shape that still contains unknowns.
+The agent did not choose to ask here, so stopping is not blocking on the human by choice. The source asked, and it cannot return data until someone answers.
 
-Use this when:
+The flag is set by code, before either mode sees the result. No second model guesses whether a reply was a question:
 
-- The missing value is required for routing or entity resolution.
-- No safe default exists.
-- The plan would be misleading without the answer.
-
-## Source Elicitation
-
-Source elicitation is the hard case. It happens after retrieval begins, when a downstream source asks back instead of returning final data.
-
-```text
-Step 1: query promotion lift      -> returns data
-Step 2: query regional    -> asks "in-store or online?"
-```
-
-The source's ask-back must be detected before the report writer runs. Do not rely on a second model to guess whether a source result is a clarification if the source protocol can say so.
-
-| Source shape | How the flag is set |
+| How the source replies | How `is_elicitation` gets set |
 |---|---|
-| Native signaling | The client stamps `is_elicitation: true` on the result. |
-| Status-code protocol | A deterministic classifier maps `input-required` to elicitation. |
-| Prose-only replies | A narrow deterministic ladder catches clarification phrases and question-shaped no-table replies. |
+| It signals elicitation natively | The client stamps `is_elicitation: true` on the result. |
+| It uses a status code | A fixed classifier maps `input-required` to elicitation. |
+| It replies only in prose | A narrow ladder of fixed rules catches clarification phrases and question-shaped replies with no table. |
 
-Detection is deterministic before either mode sees the result. What differs is who acts on it. [Step 8a](step-8a-reactive-mode-prompt.md#source-elicitation-in-reactive) showed that reactive mode relies on a prompt rule to relay the question. Deep mode checks `pending_elicitation()` in `DeepExitPathMiddleware` and skips report generation in code. The step stays open until the user answers.
+What happens next differs by mode. Reactive mode relies on a prompt rule to relay the question ([Step 8a](step-8a-reactive-mode-prompt.md#source-elicitation-in-reactive) explains that gap). Deep mode asks the model to word the question, but does not trust it to decide whether a report may be written:
 
-**Clarification handling is deterministic for deep at the report boundary.** The model is still prompted to relay the question politely, but it is not trusted to decide whether a report may be written. If a current-cycle step's latest successful result is an elicitation, `pending_elicitation()` blocks the report.
+1. The source client stamps `SourceResult.is_elicitation`.
+2. `provenance.py` owns `pending_elicitation()`, which asks whether any step in the current cycle still has an open source question.
+3. `DeepExitPathMiddleware` skips report generation while that is true. This is the real guard.
 
-The "latest successful" qualifier covers two cases. A failed retry should not clear an open source question, and an older elicitation should not block forever after the same step later returns real data. The predicate groups successful results by `step_id`, keeps the latest one per step, then asks whether any of those latest successes still carries `is_elicitation`.
+The exit path needs a code check because a multi-step report written over an open "in-store or online?" reads like a finished answer to a question the user never got to settle.
 
-The deterministic deep path has three owners:
+## Which record says the question is still open { #which-record-says-the-question-is-open }
 
-1. **Source adapter/client** stamps `SourceResult.is_elicitation`.
-2. **`provenance.py`** owns `pending_elicitation()`, the shared predicate that asks, "is any current-cycle step's latest successful retrieval still waiting on the user?"
-3. **The report gates call that predicate before output is written.** `SufficiencyGateMiddleware` should not grade a report-ready evidence set while elicitation is pending, and `DeepExitPathMiddleware` must skip report generation when `pending_elicitation()` is true.
+`pending_elicitation()` looks like a one-liner. It is easy to write it so that it reads the wrong record.
 
-That is the "middleware gate" in deep: the model may phrase the relayed question, but the sufficiency/exit path code decides whether a report is allowed.
+A step can have several results over a cycle: the question, a failed retry, the real data after the user answers. They all land in the `source_results` channel, which only appends (it uses an `operator.add` reducer), so results sit in the order they were appended. A re-query always lands after the result it replaces. The check has to pick one result per step as that step's current state. There are three obvious ways to pick:
 
-Deep needs that code backstop because the failure mode is expensive: a polished report written over "which market definition?" looks like success and is wrong.
+| Check | After the user answers and the re-query returns data | After the user answers and the re-query fails |
+|---|---|---|
+| Any result in the cycle was ever an elicitation | Still blocked. The answer never clears it. | Blocked |
+| The step's latest result is an elicitation | Clear | Clear. The failure erases the open question, and a report can be written without the user's answer. |
+| The step's latest **successful** result is an elicitation | Clear | Blocked, until real data replaces the question. |
 
-## Partial Source Clarification
+The predicate uses the third. It groups the current cycle's successful results by `step_id`, keeps the latest one for each step, and asks whether any of those still carries `is_elicitation`.
 
-When one source returns data and another asks back, deep should not ship a partial report.
+The third check has two costs. It depends on every result recording whether it succeeded and which step it belongs to. And it cannot tell "the user has not answered yet" from "the user answered and the source then failed". Both block the report. In the second case the step is waiting on the source, not on the user, so whatever the turn shows instead of a report has to explain that, and this check alone does not say which case it is.
 
-`pending_elicitation` is a whole-cycle gate: if any current step is still waiting on the user, the entire report waits. That does not mean the successful result is discarded. It stays in the accumulating `source_results` channel.
+A step that never succeeded at all has no successful result, so this check does not block on it. Whether a report may go ahead without that step is a different question, and this predicate does not answer it.
 
-The user-facing question should mention both facts:
+??? tip "New to this? Keeping the latest item per key"
+
+    A list of events often has several entries for the same thing, and you want only the newest one for each. Walk the list in the order the events were added and overwrite a dictionary entry each time you see the key again. Whatever is left is the latest per key. Skip the events that should not count before you overwrite.
+
+    === "Python"
+
+        ```python
+        # Results in the order they were added. s1 returned data. s2 asked a question first.
+        answered_ok = [
+            {"step": "s1", "status": "ok", "asked": False},
+            {"step": "s2", "status": "ok", "asked": True},
+            {"step": "s2", "status": "ok", "asked": False},     # the re-query returned data
+        ]
+        answered_fail = [
+            {"step": "s1", "status": "ok", "asked": False},
+            {"step": "s2", "status": "ok", "asked": True},
+            {"step": "s2", "status": "error", "asked": False},  # the re-query failed
+        ]
+
+        def any_ever(results):
+            return any(r["asked"] for r in results)
+
+        def latest_result(results):
+            latest = {}
+            for r in results:
+                latest[r["step"]] = r["asked"]
+            return any(latest.values())
+
+        def latest_successful(results):
+            latest = {}
+            for r in results:
+                if r["status"] == "ok":          # a failure never overwrites
+                    latest[r["step"]] = r["asked"]
+            return any(latest.values())
+
+        for check in (any_ever, latest_result, latest_successful):
+            print(check.__name__, check(answered_ok), check(answered_fail))
+        # any_ever True True             blocks forever
+        # latest_result False False      a failed re-query clears the question
+        # latest_successful False True   right in both cases
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        // Results in the order they were added. s1 returned data. s2 asked a question first.
+        const answeredOk = [
+          { step: "s1", status: "ok", asked: false },
+          { step: "s2", status: "ok", asked: true },
+          { step: "s2", status: "ok", asked: false },     // the re-query returned data
+        ];
+        const answeredFail = [
+          { step: "s1", status: "ok", asked: false },
+          { step: "s2", status: "ok", asked: true },
+          { step: "s2", status: "error", asked: false },  // the re-query failed
+        ];
+
+        const anyEver = (results) => results.some((r) => r.asked);
+
+        const latestResult = (results) => {
+          const latest = new Map();
+          for (const r of results) latest.set(r.step, r.asked);
+          return [...latest.values()].some(Boolean);
+        };
+
+        const latestSuccessful = (results) => {
+          const latest = new Map();
+          for (const r of results) {
+            if (r.status === "ok") latest.set(r.step, r.asked);   // a failure never overwrites
+          }
+          return [...latest.values()].some(Boolean);
+        };
+
+        for (const check of [anyEver, latestResult, latestSuccessful]) {
+          console.log(check.name, check(answeredOk), check(answeredFail));
+        }
+        // anyEver true true              blocks forever
+        // latestResult false false       a failed re-query clears the question
+        // latestSuccessful false true    right in both cases
+        ```
+
+## One source answers and another asks back
+
+When one source returns data and another asks back, deep mode does not ship a partial report. `pending_elicitation()` covers the whole cycle, so if any step is still waiting, the whole report waits.
+
+The data that did arrive stays in `source_results`, and the question to the user says so:
 
 ```text
 "I have the promotion lift figures. For regional sales, the source asks:
 in-store or online?"
 ```
 
-When the user answers, the system re-queries only the asking step. The already completed result is reused from state.
+## Answering a source's question
 
-## Elicitation Reply Is Not Resume
+The run that relayed the question finished normally and left no `interrupt()` behind, so the user's answer is a fresh graph run on the same `thread_id`, not a `Command(resume=...)`. The plan stays locked, the finished result is reused, and only the asking step is re-queried. Its new `provenance_id` comes from the changed sub-question, so the evidence set changes and the turn can report. [Step 8c](step-8c-plan-lifecycle.md) explains why reopening the plan here would drop the data already fetched.
 
-To the user, an elicitation reply looks like answering a paused run. Internally, it works differently from plan approval.
+## The zero-retrieval guard
 
-| Question | Plan approval | Source elicitation reply |
-|---|---|---|
-| Graph state left behind | Pending `interrupt()` | None; the previous run completed normally |
-| How the user's response enters | `Command(resume={"type": "approve"})` or an equivalent staged resume value | Fresh graph invocation on the same `thread_id` |
-| Does it re-plan? | Not applicable | No; the plan stays locked |
-| What is reused? | The checkpointed plan and state | Completed source results from `source_results` |
-| What runs? | SQS worker resumes approved execution | The ordinary deep reply path re-queries the open step |
+The exit path refuses to write a report when the current cycle has no evidence to report on. That happens in two cases:
 
-The clarified step gets a new `provenance_id`, so the evidence set changes and the turn can now report.
-
-Re-planning would mint a new `plan_id`, which would orphan the carried result from the current cycle. Current-cycle evidence is filtered by plan identity, so keeping the locked plan is what lets the clarified turn reuse already-fetched data safely.
-
-## Zero-Retrieval Guard
-
-The exit path should refuse to write a report when there is no current-cycle evidence. That can happen when:
-
-- A source elicitation is pending.
 - Retrieval produced no usable result.
-- SQS redelivered a run whose evidence set was already reported.
+- The queue delivered a run again whose evidence was already reported (`reported_cycle` matches).
 
-The guard prevents a report from being generated over nothing or over the same `reported_cycle` twice. This is a code boundary, not a prompt preference.
+An open source question is a separate block. The cycle may already hold evidence from other steps, and `pending_elicitation()` stops the report anyway.
 
-## There Is No DeepClarificationMiddleware
+This check lives in the exit path code, not in the prompt, so a report over nothing or the same report twice cannot depend on the model noticing.
 
-Clarification in deep rides existing seams:
+## Review checklist
 
-- The `submit_plan` tool handles plan-gate clarification.
-- The turn classifier handles terminal clarification before planning.
-- Source clients set `is_elicitation`.
-- Provenance helpers answer "is any current step waiting on the user?"
-- The sufficiency and exit path middlewares decide whether a report can be written.
-
-That is better than a generic "clarification middleware" because each kind of clarification has a different lifetime. A plan-gate clarification resumes an interrupt; a source elicitation reply is a new invocation; a terminal clarification has no plan yet.
-
-## Review Checklist
-
-- Does the system clarify entity or metric gaps before writing todos?
-- Does source elicitation have a deterministic flag before the model sees the result?
-- Does the report writer refuse to run while `pending_elicitation()` is true?
-- Does a source elicitation reply enter as a fresh invocation on the same `thread_id`, not `Command(resume=...)`?
-- Does the reply keep the locked `plan_id` and re-query only the open step?
-- Does the user-facing question mention any data already fetched, so the user knows only part of the work is pending?
+- Does the prompt fill entities from the conversation and user context before it asks?
+- When the model is unsure between two readings, does it state its assumption on the plan card instead of guessing silently?
+- Does an entity or metric gap get one question before `write_todos`?
+- Is `is_elicitation` set by code before any model sees the result?
+- Does the report path refuse to run while `pending_elicitation()` is true?
+- Does that check read each step's latest successful result, so a failed re-query does not clear the question?
+- Does the user's answer enter as a fresh run on the same `thread_id`, with the plan still locked and only the open step re-queried?
 
 ---
 
 !!! check "You should now understand"
-    - The difference between plan-gate, terminal, source, and zero-retrieval clarifications
-    - Why source elicitation is not the same as plan approval resume
-    - Why partial source clarification blocks the whole report but keeps completed data
-    - Why deep clarification is distributed across gate, source clients, provenance, sufficiency, and exit path
+    - Why the agent asks last, and states its assumption instead of guessing silently
+    - The four kinds of question and which one is a real `interrupt()`
+    - Why "is a question still open" must read each step's latest successful result
+    - What that check cannot tell apart
+    - Why the answer to a source's question is a fresh run and not a resume
 
 ??? question "Try this"
-    **A turn queries two sources. One returns data; the other asks the user to choose retail or non-retail. The user answers on the next turn. Should the system call `Command(resume=...)`, re-open the plan gate, or invoke the graph normally on the same thread?**
+    **A source asked "in-store or online?". The user answered "in-store", and the re-query timed out. The model has data from the other step and writes a confident report. Which check should have stopped it, and what did it read?**
 
     ??? success "Answer"
-        Invoke the graph normally on the same `thread_id`. The elicitation turn did not leave a pending `interrupt()`, so there is nothing to resume. The plan stays locked, the completed source result remains in `source_results`, and only the asking step is re-queried with the user's answer folded in.
+        `pending_elicitation()` in the exit path. It groups the cycle's successful results by step and keeps the latest for each. The timeout was not a success, so the step's latest successful result is still the question, and the report is blocked. If the check had read the latest result of any kind, the timeout would have cleared the question and the report would have gone out without the user's answer.
+
+*Next: [Step 8c · Plan lifecycle](step-8c-plan-lifecycle.md), when to replan, extend the locked plan, or skip planning.*
