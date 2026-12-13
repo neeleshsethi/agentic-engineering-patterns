@@ -1,12 +1,16 @@
 ---
-summary: "Make the agent show its plan before expensive work begins."
+summary: "A follow-up that never touched the plan came back carrying last topic's plan as current. The approval gate runs on some turns and not others, and everything tied to the plan has to know which turn made it."
 ---
 
 # Step 3 · Planning and human approval
 
 > **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Never Block on the Human, Model the Domain, Make Operations Idempotent, Sequence work into verifiable units
 
-The agent now has durable state and the right context at the model boundary. The next job is to stop it from doing expensive work too early.
+A user asked a follow-up question. The agent answered it directly, without drafting a new plan, which was correct. Later the conversation showed the previous topic's plan as the current plan.
+
+The plan lived in a state channel that keeps its last value until something overwrites it. The follow-up turn never wrote a new plan, so the channel still held the old one. At the end of every turn we saved the plan to that turn's record. The old plan got stamped onto a turn it had nothing to do with, and later came back looking current.
+
+An approval gate does not run on every turn, and that is the small thing that bit us. **Anything you save about the plan has to know which turn created the plan.** This page builds the gate, and the fix for this bug sits in [the section on turns that skip it](#a-plan-that-outlives-its-turn).
 
 This chapter builds the planning gate: the model drafts a plan, the human approves or refines it, and only then does execution begin. That one design choice changes the topology of the system. The run can no longer live inside one HTTP request.
 
@@ -59,6 +63,20 @@ user question -> LLM plans (internal, never shown) -> agent executes -> answer
 ```
 
 Everything happens in one HTTP request, one graph invocation, one stream. The LLM might plan correctly. The problem is trust and cost. If the model misread the question, you want to catch it before three source calls run, not after. So you want to show the plan first, and wait.
+
+## Where the human approves
+
+The standard name for this is **human-in-the-loop** approval. There are three places to put it:
+
+| Option | What it costs |
+| --- | --- |
+| Ask in the prompt: "check with the user before running queries" | Nothing to build, and nothing enforces it. The model can skip the question. |
+| Approve each tool call | The human approves calls, not a plan. A plan with four source queries asks four times, and no prompt shows the whole plan. |
+| One plan-level gate: a `submit_plan` tool that pauses the run (chosen) | One approval covers the whole plan. You build the plan projection, the state machine and the resume path on this page. |
+
+Deep Agents ships the second option. Its `interrupt_on` setting names the tools that need approval, and each paused call can be approved, edited, rejected or answered. Calls that need approval in the same step are batched into one interrupt, and a checkpointer is required, for the same reason this page needs one. It fits tools whose individual calls are risky. Our risk was the plan as a whole: spending money on the wrong research. So the gate sits on the plan.
+
+**Principle · Never Block on the Human.** Stop only where the requirement demands. One gate before the expensive part, and no process waiting while the human reads.
 
 ## The One Primitive: `interrupt()`
 
@@ -117,6 +135,8 @@ def submit_plan(plan, thread_id):
 Refine the plan twice and that notification fires three times: once on the initial proposal, once per resume. This is the single most common bug in resumable graphs. The fix is one of two things: move side effects to *after* `interrupt()`, or make them idempotent (check whether the work was already done before doing it).
 
 It follows that all code before `interrupt()` must be a pure, deterministic function of durable state. If it computes the plan, that computation has to produce the identical plan every time it re-runs. That requirement drives the design in the rest of this article.
+
+**Principle · Make Operations Idempotent.** Ask "what if this runs twice?" Before `interrupt()`, the answer is "it does, on every resume", so everything there has to converge on the same result.
 
 ## Designing The Interrupt Payload
 
@@ -270,7 +290,7 @@ Here are both outcomes, approve and refine, with what the tool returns to the ag
               │                                     │
               ▼                                     ▼
     AGENT reads ToolMessage               AGENT reads ToolMessage
-    → runs query_cortex,                  → edits its own todo steps
+    → runs query_source,                  → edits its own todo steps
       query_market_data, etc.               → calls submit_plan again
     → writes report                       → back to interrupt() ↑
 ```
@@ -297,6 +317,8 @@ Two payoffs:
 
 So a refine round means the agent edits its todos, calls `submit_plan` again, and the projection produces the revised plan automatically. There is no plan object being mutated in place.
 
+The todo list is Deep Agents' own planning tool, `write_todos`. Deep Agents treats the list as the plan. This design treats it as raw input and **derives** the plan from it, which is the same move as a read model in event sourcing: the stored facts are the todos, and the plan is a view computed from them.
+
 ## The Gate Does Not Run On Every Turn
 
 The full plan workflow is expensive and state-changing:
@@ -320,6 +342,23 @@ A locked plan keeps its `plan_id`, step ids, and carried evidence attached to th
 
 The rule is simple enough to review: clarification about the user's intended entity or metric happens before planning; source ambiguity can ride the plan gate; once a plan is locked, only a genuinely new question reopens planning.
 
+## A plan that outlives its turn
+
+Most turns skip the gate, and that is where the opening bug lived. The `plan` channel is `LastValue`: a turn that does not write it keeps the previous value. The exit path saved the plan onto every completed turn's record, including follow-ups that never called `submit_plan`. A stale plan got stamped onto a follow-up row and later came back as the current plan.
+
+There are two ways to fix it:
+
+- **Clear the plan channel on every turn that skips the gate.** That breaks the turns that should keep the locked plan: an extension or a source-elicitation reply runs under the current plan.
+- **Record which turn minted the plan.** Stamp `plan.minted_run_id = deep_run_id` when the plan is created, and save the plan only when that id matches the current turn's run id. Fail open when either is missing. This is the fix we shipped.
+
+```python
+minted = plan.minted_run_id if plan else None
+if plan and (minted is None or deep_run_id is None or minted == deep_run_id):
+    persist_plan(turn_record, plan)     # this turn made the plan, or we cannot tell (fail open)
+```
+
+**Principle · Model the Domain.** "This turn made the plan" and "this turn ran under the plan" are different facts. Putting the minting turn's id on the plan stores that difference in the data, instead of leaving end-of-turn code to guess it.
+
 ## The State Machine Lives In Code
 
 The plan has a lifecycle, and code owns every transition, not the model:
@@ -338,7 +377,7 @@ The model only ever writes plan *content*, and only in DRAFT. The `locked` trans
 
 ## Concurrency: One Resume At A Time
 
-Imagine a user opens the plan approval screen in two browser tabs. Both show the same plan. Both have an "Approve" button. If they click approve in tab A and then again in tab B half a second later, two HTTP requests hit your server at almost the same moment — both trying to resume the same graph thread.
+Imagine a user opens the plan approval screen in two browser tabs. Both show the same plan. Both have an "Approve" button. If they click approve in tab A and then again in tab B half a second later, two HTTP requests hit your server at almost the same moment, both trying to resume the same graph thread.
 
 LangGraph does not support two runs on the same thread at once. If both requests succeed, the graph executes the research plan twice in parallel, each writing to the same checkpoint. Whichever finishes last wins and overwrites the other's work. The user gets one result, one run's state is silently lost, and nothing logs an error.
 
@@ -403,4 +442,4 @@ Once a plan is locked, the run itself has to survive worker crashes and reconnec
     ??? success "Answer"
         The plan would now be authored by a separate out-of-band model call that does not share the agent's full prompt, tools, state, or conversation context. The gate tool should pause exactly once and return the human's feedback as a tool result. The agent loop should read that feedback, update the plan, and call `submit_plan()` again.
 
-*Next: [Step 4 · Identifiers that hold a run together](step-4-identifiers.md) — once a plan can pause, refine, and queue, you need to name the thread, plan, pause, attempt, stream events, and ownership token precisely.*
+*Next: [Step 4 · Identifiers that hold a run together](step-4-identifiers.md). Once a plan can pause, refine, and queue, you need to name the thread, plan, pause, attempt, stream events, and ownership token precisely.*
