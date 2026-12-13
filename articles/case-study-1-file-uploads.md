@@ -10,17 +10,17 @@ summary: "Let a user upload a file and have the agent answer, chart and cite fro
 
 A user attached a file and asked a question that needed both the file and the company's data. The agent split it into sub-questions and sent one of them to a governed data source, worded as "the figures in the attached deck". The source answered "please re-upload the file". It had never seen the upload, because the governed sources live in other systems and only the agent can read what a user attaches.
 
-That bug is the shape of the whole feature. An uploaded file is visible to exactly one component, and every design choice on this page follows from who can see what. The file is extracted once, at upload, into named parts. The model never sees the file itself. It sees a catalog of parts and reads the ones it needs through tools. The governed sources never see it at all, and code refuses any source question that names it.
+That bug is the shape of the whole feature. An uploaded file is visible to exactly one component, and every design choice on this page follows from who can see what. The file is extracted once, at upload, into named parts. The file is never placed in the prompt. The model sees a catalog of parts and reads the ones it needs through tools. The governed sources never see it at all, and code refuses any source question that names it.
 
-The feature lets a user upload a file to the same analytics agent as the rest of the series, then ask about it, reproduce its charts and tables, and get the page a number came from. The agent already queries governed data sources (text-to-SQL agents over a warehouse, and a third-party market-data panel). Now it also has to read whatever a user drops into the chat, such as a 30-slide deck, a workbook with formulas or a scanned PDF. It took about six weeks and roughly fifty pull requests, most of them bug fixes. [Case study 2](case-study-2-files-across-turns.md) covers the problems that only show up across turns.
+The feature lets a user upload a file to the same analytics agent as the rest of the series, then ask about it, reproduce its charts and tables, and get the page a number came from. The agent already queries governed data sources (text-to-SQL agents over a warehouse, and a licensed third-party data provider). Now it also has to read whatever a user drops into the chat, such as a 30-slide deck, a workbook with formulas or a scanned PDF. Most of the work after the first version was bug fixes. [Case study 2](case-study-2-files-across-turns.md) covers the problems that only show up across turns.
 
-Two lessons from it are less obvious than the split. A rule the model ignored in the system prompt worked once the same rule came back inside a tool result. And re-inserting the user's pictures at the end of the prompt on every model call produced zero cached tokens on picture-heavy turns, while pinning each picture where it was first viewed kept the cache warm.
+Two lessons from it are less obvious than the split. A rule the model ignored in the system prompt worked once the same rule came back inside a tool result. And re-inserting the user's pictures at the end of the prompt on every model call produced zero cached tokens across the model calls of a picture-heavy turn, while pinning each picture where it was first viewed let those calls reuse the cache.
 
 ## Where the design starts
 
 The design started from two questions, not from the upload button or the prompt, because every later choice depends on them.
 
-**1. What is the unit the agent reasons about?** It is not "the file". It is a **part**: a sheet, a slide, a chart on a slide, a page, a table on a page. Parts are what the model reads, cites, charts and de-duplicates. Get this noun right and storage, tools and identity follow from it.
+**1. What is the unit the agent reasons about?** It is not "the file". It is a **part**: a sheet, a slide, a chart on a slide, a page, a table on a page. Parts are what the model reads, cites, charts and de-duplicates. Storage, tools and identity are all keyed on it.
 
 **2. Where does each kind of state live, and for how long?** The original bytes, the extracted parts, the binding of a file to a chat, the evidence a turn produced, and the context assembled for one request have five different lifetimes. Mixing them up caused most of the bugs in Case study 2.
 
@@ -63,7 +63,7 @@ The requirement in bold drives more decisions than any other. Each question belo
     No. The object store is the only store. A per-file manifest (`probe.json`) describes the parts. A per-chat `bound-ids.json` is the binding table, updated with conditional writes (`If-Match` / `If-None-Match`) as a compare-and-set. That is enough because there is one write pattern (append an id) and every read is by key. It is the same conditional-write idea as the lock in [Bridge · DynamoDB conditional writes and SQS](bridge-dynamodb-and-sqs.md), on a different store.
 
 ??? question "Can the governed data sources read the file?"
-    No, and code enforces it. That is the bug at the top of this page. A check refuses any source question that names an uploaded file, in both modes, and the prompt rule says the same.
+    No, and code enforces it. That is the bug at the top of this page. A check refuses any source question that names an uploaded file, in both agent modes ([reactive and deep](case-study-2-files-across-turns.md#reactive-versus-deep-one-tool-set-two-harnesses)), and the prompt rule says the same.
 
 ??? question "Who draws the charts: the source, the model, or us?"
     We do. Sources return plottable tables, and our chart assembly draws them. The model only **pins** which table to draw as which chart type. Asking a text-to-SQL source to "create a line chart" broke things, so source questions now ask for data only. ([Case study 3](case-study-3-chart-agent.md) revisits this choice.)
@@ -74,7 +74,7 @@ The requirement in bold drives more decisions than any other. Each question belo
 ??? question "How does a follow-up turn see a file attached two turns ago?"
     The frontend sends `attachment_ids` only on the turn a file is attached. The server keeps the chat's set in `bound-ids.json` and lists every bound file on every turn, marked `(new this turn)` or `(attached earlier)`.
 
-## Name the data shape before writing any code
+## The data shape
 
 Three frozen dataclasses carry the whole design.
 
@@ -116,7 +116,7 @@ Three choices in those types need a reason.
 
 **Part names are strings with a grammar.** `slide:N:chart:K`, `page:N:table:K`, `sheet:X:picture:N`. One pattern across every format means a single tool argument can address anything, `a|b|c` batch reads work for free, and the name is a stable key for identity and citations.
 
-**The grid stores raw strings.** Numbers are parsed at read time, with market-aware rules. The parser leaves a cell outside the number grammar as text, because a missing chart point can be detected and a wrong number cannot. That fallback is safe for values but not for structure, which is why the number parser below had to exist. Header names are resolved at read time too, so a parser fix never needs a re-upload.
+**The grid stores raw strings.** Numbers are parsed at read time, with locale-aware rules. The parser leaves a cell outside the number grammar as text, because a missing chart point can be detected and a wrong number cannot. That fallback is safe for values but not for structure, which is why the number parser below had to exist. Header names are resolved at read time too, so a parser fix never needs a re-upload.
 
 **`unsupported` is a list of flags, not an exception.** `too-large`, `picture-read-failed`, `chart-names-only-on-slide-picture`. The agent reads these in the catalog and can say "slide 12 is an image I couldn't read", and one failed part never fails the whole upload.
 
@@ -124,7 +124,7 @@ Two more shapes matter later. The **evidence record** is one entry in the `sourc
 
 **Principle · Model the Domain.** Name the unit the system actually reasons about. "The file" was the wrong noun, because almost nothing reads, cites or charts a whole file. The one exception is the `run_python` escape hatch. Making the part a type with a name grammar gave the tools one argument shape, citations a stable key, and failures a place to live (`unsupported`) without failing the upload.
 
-## Storage layout: one prefix per chat, manifest written last
+## Storage layout
 
 ```text
 chats/{user}/{chat_id}/
@@ -139,13 +139,13 @@ chats/{user}/{chat_id}/
 
 Two patterns make the store safe without a database.
 
-**Commit marker.** `probe.json` is written last. Every reader requires a manifest whose `attachment_id` matches, so an upload that crashed halfway is invisible, because there is nothing to claim or read. The same check doubles as the authority check on claim and on download.
+**Commit marker.** `probe.json` is written last. Every reader requires a manifest whose `attachment_id` matches, so an upload that crashes before its manifest is written is invisible to readers. A chat can only claim an upload whose manifest exists, so it can never bind a half-written one.
 
 **Deterministic id.** `attachment_id` is a `uuid5` over the chat id, user id, client upload id and filename. A client retry of the same upload overwrites the same prefix instead of leaving an orphan. There is deliberately no content hash. Re-uploading the same bytes with a new client id gives a new attachment, which is what "re-upload and start again" should do.
 
 ??? tip "New to this? A commit marker"
 
-    A write that touches many objects can crash halfway. A commit marker is one small object written last, and readers treat the write as existing only if the marker is there. A crash before the marker leaves nothing a reader can see, so there is nothing to clean up.
+    A write that touches many objects can crash halfway. A commit marker is one small object written last, and readers treat the write as existing only if the marker is there. A crash before the marker leaves nothing a reader can see. The leftover objects are removed later by a lifecycle rule.
 
     === "Python"
 
@@ -246,7 +246,7 @@ Three costs:
 
 1. **Cap the body before multipart parsing.** A 2 GB upload should fail before it is buffered.
 2. **Sniff the kind from bytes, not the extension.** A `.xlsx` that is really a zip of something else is refused.
-3. **Guard the parsers.** Office files are zips of XML: refuse zip bombs and XML entity expansion, and cap cells per sheet.
+3. **Guard the parsers.** Office files are zips of XML, so refuse zip bombs and XML entity expansion, and cap cells per sheet.
 4. **Dispatch to one prober per kind.** A `PROBES` dict maps each kind to its prober. *A kind missing from the map is a `KeyError`, never a fall-through to another format's parser.*
 5. **Read pictures best-effort.** A vision model transcribes charts and scanned pages, 8 in parallel. A failed read flags that one picture; the upload still succeeds.
 6. **Write parts, then the manifest.** Commit marker last.
@@ -254,7 +254,7 @@ Three costs:
 
 The vision prompt is narrow on purpose. It asks the model to copy the visible words, then write one `label<TAB>number-as-printed` line per value, *never estimating values from bar or slice sizes.* Two or more parsed number lines become a two-column grid. A chart whose numbers aren't printed stays text, and the agent says so.
 
-**Principle · Boundary Discipline.** Do the distrust once, where outside data crosses in. The upload handler caps the size, sniffs the kind from the bytes, guards the parsers and refuses kinds it has no prober for, so nothing past the manifest has to wonder what a file really is.
+**Principle · Boundary Discipline.** Do the distrust once, where outside data crosses in. The upload handler caps the size, sniffs the kind from the bytes, guards the parsers and fails loudly on a kind it has no prober for, so nothing past the manifest has to wonder what a file really is.
 
 ## Per-format readers
 
@@ -266,7 +266,7 @@ Every format has one bug that shaped its reader.
 | pptx | Read chart XML for series and cached points; name series from legend shapes. | Charts from a slide plugin cache numbers but no names, so series were drawn with placeholder names. |
 | pdf | Positioned text extraction; drop text hidden under opaque shapes. | A hidden badge under a shape was read as `40 -45 510`. The native PDF library was not thread-safe, which needed one process-wide lock. |
 | csv / txt | BOM detection, then a charset detector over several code pages. | Turkish, Korean and Japanese files were garbled because a Western code page was tried first and "succeeded". |
-| Banded sheets | Name repeated headers `<band> · <name>` from the label above. | One column name repeated across 21 scenario blocks returned 2.13 where the right value was 1.614. |
+| xlsx, banded sheets | Name repeated headers `<band> · <name>` from the label above. | One column name repeated across many scenario blocks, so a lookup returned the value from the wrong block. |
 
 ### Cached and uncached formulas
 
@@ -290,7 +290,7 @@ The reader never calculates. It opens the workbook once with `data_only=True` fo
 
 | Where it matters | Cached | Uncached |
 | --- | --- | --- |
-| The answer | "Total is 412", quoted from the cell. | The cell says `=SUM(B2:B9)`. The model must not guess: it computes with `run_python`, or says the total isn't stored. |
+| The answer | "Total is 412", quoted from the cell. | The cell says `=SUM(B2:B9)`. The model must not guess. It computes with `run_python`, or says the total isn't stored. |
 | Charts | 412 parses as a number; the row charts. | The parser leaves `=SUM(...)` as text. That point is missing from the chart, but nothing wrong is drawn. |
 | Provenance | Upload evidence: File · Page · Part. | If `run_python` computes it, the result is *derived* evidence with a Method row and lineage. The user can see it was calculated. |
 | Trust | Exactly what the author saw at last save. | Nothing to trust or distrust, because the value has to be computed. |
@@ -339,7 +339,7 @@ Every read returns two things. The model gets the rows or text it asked for, up 
 ```json
 {
   "ok": true,
-  "file": "Q3_ChannelReview.pptx",
+  "file": "Q3_Review.pptx",
   "read": ["slide:4:chart:1"],
   "rows": 12,
   "chartable": true,
@@ -351,17 +351,17 @@ Every read returns two things. The model gets the rows or text it asked for, up 
 
 Four rules came out of production.
 
-**The pointer tells the model what to do next.** `not_read` lists unread parts. `next_offset` pages long text. `charts_to_name` carries the instruction about unnamed charts. The listing is where the agent plans its reads, so an instruction placed there works better than the same rule in the system prompt. A system-prompt rule about unnamed charts did not change the agent's behaviour; the same rule moved into the tool result did.
+**The pointer tells the model what to do next.** `not_read` lists unread parts. `next_offset` pages long text. `charts_to_name` carries the instruction about unnamed charts. The `read_attachment` result is where the agent plans its next reads. A system-prompt rule about unnamed charts did not change the agent's behaviour, and the same rule placed in that result did.
 
-**Errors are sentences the model can act on.** Every refusal is `{"ok": false, "error": ...}` phrased as advice: *"This source cannot read uploaded files. Read the file with read_attachment first, then ask again naming the brand, metric and period."* A tool exception returns an error result through middleware and does not end the turn with "Oops!".
+**Errors are sentences the model can act on.** Every refusal is `{"ok": false, "error": ...}` phrased as advice: *"This source cannot read uploaded files. Read the file with read_attachment first, then ask again naming the product, metric and period."* A tool exception returns an error result through middleware and does not end the turn with "Oops!".
 
 **Caps are size-based, not count-based.** A multi-part read stops at 160k serialized characters (about 40k tokens), and the first part is always admitted. An old "10 parts" cap was replaced when someone measured that every part of a 52-chart deck fits in about 29k characters. The cap is about twice the size at which the framework offloads a tool result to a file, so a very large read comes back as a path and a preview ([Case study 2](case-study-2-files-across-turns.md#offloading-large-tool-results)).
 
-**One loop breaker instead of per-tool budgets.** Per-tool budgets (2 picture views, 4 `run_python` calls) starved deck reproduction. They became one model-call cap: 30 in reactive mode ([Step 8a](step-8a-reactive-mode-prompt.md)) and 60 in deep mode, sized for one read per slide of a 30-slide deck. Only the source query keeps its own budget, because each call takes minutes. On the last allowed call the model is offered no tools, so it answers from what it found instead of ending on "limit exceeded".
+**One loop breaker instead of per-tool budgets.** Per-tool budgets (2 picture views, 4 `run_python` calls) starved deck reproduction. They became one model-call cap: 30 in reactive mode ([Step 8a](step-8a-reactive-mode-prompt.md)) and 60 in deep mode, sized for reproducing a 30-slide deck slide by slide. Only the source query keeps its own budget, because each call takes minutes. On the last allowed call the model is offered no tools, so it answers from what it found instead of ending on "limit exceeded".
 
 ### Why pictures go in a user message, not in the tool result
 
-`view_picture` returns `"picture": "shown to you in the next message"`. A middleware then appends one request-only user message of PNGs after the tool-result block. Two provider constraints force this: some models drop images inside tool results, and some APIs reject a user message placed between parallel tool results. Pictures are never checkpointed. At most 40 stay in view, each pinned where it was first viewed, so the prompt prefix stays stable and the prompt cache stays warm. Re-inserting them at the end on every call produced zero cached tokens on picture-heavy turns.
+`view_picture` returns `"picture": "shown to you in the next message"`. A middleware then appends one request-only user message of PNGs after the tool-result block. Two provider constraints force this: some models drop images inside tool results, and some APIs reject a user message placed between parallel tool results. Pictures are never checkpointed. At most 40 stay in view, each pinned where it was first viewed, so the prompt prefix stays the same from one model call to the next within a turn and those calls hit the prompt cache. Re-inserting them at the end on every call produced zero cached tokens on picture-heavy turns.
 
 ## File rules in the prompt
 
@@ -369,10 +369,10 @@ About 800 words of file rules used to sit in every prompt. Now `FileContext.rule
 
 ```text
 [Files]
-a1b2c3d4  Q3_ChannelReview.pptx   PowerPoint, 20 slides   (new this turn)
+a1b2c3d4  Q3_Review.pptx          PowerPoint, 20 slides   (new this turn)
 e5f6a7b8  sales_2025.xlsx          Excel, 3 sheets         (attached earlier)
 
-UPLOADED_FILE_RULES (version: 3f9a1c)
+UPLOADED_FILE_RULES (version: v23)
   tool use · tables from files · replicate a chart · sources cannot open files ·
   name the source after a file answer · security boundary
 ```
@@ -387,7 +387,7 @@ UPLOADED_FILE_RULES (version: 3f9a1c)
 
 The rule block carries a version because the file-rules version was bumped by hand from v1 to v23, and parallel branches bumped to the same number four times. Derive the prompt version from a content hash, and put it in trace metadata so evals can diff runs by prompt.
 
-**Principle · Guard the Context Window.** Keep bulk out of the prompt and give the model pointers. The file stays in the object store, the full evidence goes to `source_results`, and the model sees a catalog, a pointer with a next step, and file rules only on turns that have a file. A turn without a file costs exactly what it did before the feature existed. The one place bulk can still reach the model is a large read, and the size cap plus the framework's offload to a file keeps that bounded.
+**Principle · Guard the Context Window.** Keep bulk out of the prompt and give the model pointers. The file stays in the object store, the full evidence goes to `source_results`, and the model sees a catalog, a pointer with a next step, and file rules only on turns that have a file. The one place bulk can still reach the model is a large read, and the size cap plus the framework's offload to a file keeps that bounded.
 
 ## Review checklist
 
