@@ -50,7 +50,16 @@ def shutdown():
 
 The fix did not stop at the runner. The cached clients now remember, by weak reference, the loop that created them. If a job ever runs on a different loop, they raise a named error that says a per-job loop is back, instead of the vague `Event loop is closed` on some later call.
 
-**Principle · Encode Lessons in Structure.** "Never call `asyncio.run()` per job" is an instruction someone will forget. A check that fails with an error naming the mistake does not get forgotten.
+**Principle · Encode Lessons in Structure.** A lesson is a mistake you have already made once. The principle says to keep the rule that prevents it in code that runs, not in text someone has to remember.
+
+- **The mistake:** each job called `asyncio.run()`, and the cached client failed on the next job with `Event loop is closed`.
+- **Where the rule lived:** nowhere. A loop per job was the design, and the API's single long-lived loop had hidden the problem.
+- **Where it lives now:** one runner for the process, and cached clients that remember the loop that created them. Used on a different loop, a client raises an error that names the per-job loop, instead of the vague `Event loop is closed` on some later call.
+
+```python
+asyncio.run(run_job(message))   # before: a new loop per job
+runner.run(run_job(message))    # after: one loop for the process
+```
 
 ??? tip "New to this? Event loops and the objects bound to them"
 

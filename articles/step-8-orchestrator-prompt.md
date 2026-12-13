@@ -57,6 +57,12 @@ rebuild_artifacts  redraw charts from evidence already held
 read_file          playbooks only, fenced by a guard middleware
 ```
 
+**Principle · Encode Lessons in Structure.** A lesson is a mistake you have already made once. The principle says to keep the rule that prevents it in code that runs, not in text the model has to obey.
+
+- **The mistake:** the framework offered the model `task`, and a sub-agent's retrievals skip the approval gate.
+- **Where the rule lived:** a prompt line, "Do not use `task`".
+- **Where it lives now:** the middleware above, which takes the tool out of every model request.
+
 This filter controls what the model is offered, not what the graph will run. My reading of the framework is that the removed tools stay registered, so a call written by name alone could still execute. We did not add a check for that. A guard that rejects unlisted tool names where tool calls run would close it. [Step 8e](step-8e-code-components-and-organization.md) lists all seven middlewares and why their order matters.
 
 `query_source` is in that list in every phase. No code stops the model from calling it before the human approves. The gate's `interrupt()` pauses the graph only when the model calls `submit_plan`. What holds the order is the prompt ("Never call `query_source` before the plan is approved") and, after each refine, the gate's reply, "Do not start any retrieval yet." The gate guarantees that the human sees a plan when the model submits one. It does not guarantee that the model submits before it retrieves. A tool list that depends on the plan's phase would move this rule into code. Like the gate in [the section on the Australia bug](#the-case-that-has-to-be-both), it would have to read a signal for the current turn, not the plan's status.
@@ -262,7 +268,7 @@ The `failed` row hid. One pure function, `project_plan`, turns the model's todos
 
 The prompt line fixed the status the model had invented. A reader that refuses unknown statuses would also catch the next one. In a projection that runs during streaming, refusing should not mean raising and killing the run. Mark the step invalid where the user can see it, and have the gate refuse to submit a plan that contains one, so the model hears about it in the tool result.
 
-**Principle · Encode Lessons in Structure.** When the prompt writes a format that code reads, the prompt and the reader are one contract. Each prohibition added to the prompt is a lesson the reader can learn too, by refusing the value instead of mapping it to something valid.
+When the prompt writes a format that code reads, the prompt and the reader are one contract. Our fix for `failed` went only into the prompt. Unless the reader also refuses unknown statuses, the next invented status will hide the same way.
 
 ## Deliver the next instruction as a tool result
 
