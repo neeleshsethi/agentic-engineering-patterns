@@ -110,7 +110,7 @@ sequenceDiagram
 
 Between the two requests, **nothing is running**. The plan lives in the checkpoint, and any [replica](glossary.md#replica) can pick it up.
 
-Notice the stream closes with no `end` frame. That is correct here, and a client that reads "no `end`" as a dropped connection will throw the plan card away. [Step 5](step-5-streaming-and-background-work.md#the-clients-half-a-missing-end-isnt-always-a-drop) has the bug where ours did.
+Notice the stream closes with no `end` frame. That is correct here, and a client that reads "no `end`" as a dropped connection can throw the plan card away. [Step 5](step-5-streaming-and-background-work.md#the-clients-half-a-missing-end-isnt-always-a-drop) shows ours doing that.
 
 ## The node re-runs from the top
 

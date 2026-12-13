@@ -14,6 +14,8 @@ Code review caught this before a release. A happy-path test would not have, beca
 
 The mistake was letting the connection that shows progress decide whether the save finished. Required work has to be started, and owned, before the frame that tells the client it can leave.
 
+The browser had the mirror-image bug, covered [at the end](#the-clients-half-a-missing-end-isnt-always-a-drop): it read a stream with no `end` as a dropped connection.
+
 ## What happens on disconnect
 
 [SSE (Server-Sent Events)](glossary.md#sse-server-sent-events) is a long-lived HTTP response that sends small text frames over time instead of one final body. On the server it is an async generator: it `yield`s frames, and between yields it `await`s. When the client disconnects, Starlette (and FastAPI, which uses it) cancels the response.
@@ -165,7 +167,7 @@ async def stream():
 
 The set matters. The event loop keeps only a weak reference to a task, and Python's `asyncio.create_task` documentation warns that a task with no other reference can disappear mid-execution. The set holds it until it finishes, and the done callback removes it. The task can still fail, so `save_turn` logs its own errors.
 
-This fix covers only the window after `end`. If the user closes the tab mid-answer, the disconnect cancels `run_graph()` and the generator before `end` exists, and nothing is saved on this path. Runs where that matters belong on a worker.
+This fix covers only the window after `end`. A tab closed mid-answer is a separate case. In the first version that disconnect cancelled `run_graph()` before `end` existed, and nothing was saved. Quick mode now keeps running when the browser closes, and the reattach described below lets the user pick the turn back up.
 
 LangGraph's Agent Server makes the same separation a setting. A streamed run's `on_disconnect` option defaults to `continue`, so the run keeps going on the server after the client leaves. A client can rejoin and replay what it missed only if the run was created with `stream_resumable` on. A generator you write yourself in FastAPI gets the opposite default: the framework cancels it.
 
@@ -188,15 +190,23 @@ The assertion is on what a user would see next time: the turn is in history. It 
 
 ## The client's half: a missing `end` isn't always a drop
 
-The bug above was the server trusting `end` too much. The same week, the frontend shipped the mirror image: it trusted a *missing* `end` too much.
+The bug above was the server relying on the connection after `end`. The same week, the frontend shipped a bug from the other side: it read a missing `end` as proof that the connection had dropped.
 
 **The mistake.** The frontend added **reattach**. If you close the tab mid-answer and come back, the browser reconnects to the running turn and keeps showing it. To decide when to reattach, it asked one question: *did my stream end with an `end` frame, or was it cut off?*
 
+Two paths acted on that answer. The sketch is pseudocode; the real code lives in the browser's chat store.
+
 ```python
-def on_stream_closed(got_end_frame):
-    if not got_end_frame:                              # "the connection dropped"
-        reattach()
-        state["messages"] = server.get_history(chat_id)   # replaces the list, doesn't merge
+def on_stream_closed():
+    if not bubble.finished:          # no `end` arrived: "the connection dropped"
+        reattach()                   # also reloads history
+
+def on_queue_check():
+    if not turn.answered:            # the turn never finished, so refresh it
+        reload_history()
+
+def reload_history():
+    state["messages"] = server.get_history(chat_id)   # replaces the list, doesn't merge
 ```
 
 That rule is true for quick answers, which always finish with `end`. It is false for deep mode at the plan gate. There the server sends an `interrupt` frame and closes the stream **on purpose, with no `end`**, because the real work starts later, after the user clicks Approve ([Step 3](step-3-planning-and-human-approval.md#the-pause-primitive-interrupt)).
@@ -249,42 +259,37 @@ frontend: reattach + 2 history reloads in the same second   <span class="warn">â
   </div>
 </div>
 
-The reattach change had tests, and they passed. They covered quick chats, the only mode where "no `end`" really does mean a drop.
+The reattach change had tests, and they passed. They covered quick chats, the only mode where "no `end`" always means a drop.
 
-**The choice.** Fix the first wrong step, not the symptom. The quick patch would have stopped the history reload from wiping messages. But the reload was only the last step. The first wrong step was deciding "dropped" at all. So the fix teaches the client that `interrupt` is a proper finish too:
+**The choice.** Fix the first wrong step. The quick patch would have stopped the history reload from wiping messages. But the reload was only the last step. The first wrong step was deciding "dropped" at all. So the fix teaches the client that `interrupt` is a proper finish too:
 
 ```python
 def on_interrupt(frame):
     show_plan_card(frame)
-    mark_turn_finished(answered=True)     # "this turn ended normally"
-
-def on_stream_closed():
-    if turn_finished:                     # now True at the gate
-        return                            # no reattach, no history reload
-    reattach()
+    bubble.finished = True           # stops the reattach
+    turn.answered = True             # stops the queue check's reload
 ```
 
 In the real code that was two small changes in the chat store. On `interrupt`, mark the plan bubble as finished drawing, which stops the reattach. Also mark the turn answered, which stops a history reload that the next queue check would otherwise trigger on its own.
 
-A review comment found a second path. A message sent while another is running waits in a queue and runs on the same connection, and that queued turn got fresh handlers without the fix. So the fix became a wrapper applied to **every** turn's handlers, not a change to one of them:
+A review comment found a second path. A message sent while another is running waits in a queue and runs on the same connection, and that queued turn got fresh handlers without the fix. So the fix became a wrapper applied to **every** turn's handlers:
 
 ```python
 def ends_at_gate(handlers):
     original = handlers.on_interrupt
     def on_interrupt(frame):
         original(frame)
-        mark_turn_finished(answered=True)
+        bubble.finished = True
+        turn.answered = True
     handlers.on_interrupt = on_interrupt
     return handlers
 ```
 
 Two new tests render the real plan card and click the real Approve button: one for a direct deep send, one for a queued deep turn. Each fails without its fix and passes with it.
 
-**What it costs.** The client now has to know every frame that can legitimately end a stream. Add a third way to finish, such as a clarifying question that also pauses, and the same bug comes back unless that frame is added to the list. Naming the terminal frames in one place, shared by server and client, is what stops that.
+**What it costs.** The client now has to know every frame that can legitimately end a stream. Add a third way to finish, such as a clarifying question that also pauses, and the same bug comes back unless that frame is added to the list. Naming the terminal frames in one place that server and client share would stop that.
 
-**Names for it.** The set of frames that may end a stream is part of the **stream protocol**, its **terminal states**. Treating "no `end`" as an error is **inferring failure from absence**. That is safe only when absence has exactly one cause. Replacing state with a server snapshot instead of merging is a **last-write-wins** reload, and it loses any client-only state the snapshot doesn't hold yet.
-
-**Principle Â· Fix Root Causes.** A missing signal isn't always an error. When code guesses from a missing signal, list every case where that signal is missing on purpose, and fix the guess, not what the guess triggered.
+Treating "no `end`" as an error is **inferring failure from absence**, and that is safe only when absence has exactly one cause. When code guesses from a missing signal, list every case where the signal is missing on purpose, and fix the guess itself. Patching what the guess set off leaves the wrong guess in place. The reload that replaces the list is worth fixing on its own too, because a real drop hits it as well and loses anything the server hasn't saved yet.
 
 ## Guardrails
 
@@ -304,7 +309,7 @@ Two new tests render the real plan card and click the real Approve button: one f
     - Why `CancelledError` escapes `except Exception`, and why that left no log
     - Why the background task fixes only the window after `end`
     - Why the disconnect test needs a real server and a polling assertion
-    - Why a stream with no `end` frame isn't always a dropped connection, and why the fix belongs at the guess, not the reload
+    - Why a stream with no `end` frame isn't always a dropped connection, and why the fix belongs at the guess
 
 ??? question "Try this"
     **You move the save before `yield end` as a plain `await`. A teammate says the user now waits for the database. Is that a real problem?**
