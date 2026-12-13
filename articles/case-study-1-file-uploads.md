@@ -8,13 +8,13 @@ summary: "Let a user upload a file and have the agent answer, chart and cite fro
 
 > **Design questions:** [What are the nouns?](ch2-designing-a-deep-agent.md#nouns-and-states) · [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Model the Domain, Boundary Discipline, Guard the Context Window
 
-The capstones looked at one system after it was built. This case study builds a feature from a blank whiteboard: **let a user upload a file, and have the agent answer questions about it, reproduce its charts and tables, and cite the page a number came from.** It is the same commercial-analytics agent as the rest of the series. The agent already talks to governed data sources (text-to-SQL agents over a warehouse, and a third-party market-data panel). Now it also has to read whatever a user drops into the chat: a 30-slide deck, a workbook with formulas, a scanned PDF.
+The first design put the uploaded file in the prompt. A middleware injected the whole file into the model's context, so a 30-slide deck went back to the model on every turn and on every step of the agent loop. It was rejected for exactly that reason.
 
-The feature took about six weeks and roughly fifty pull requests to get right. Most of those PRs were bug fixes, and the bugs are the useful part. This page covers the core design in the order you would present it in a system-design interview. [Case study 2](case-study-2-files-across-turns.md) covers the hard parts that only show up across turns: table refs, dedup, provenance, and the bug catalog.
+The design that replaced it splits the work in two. The file is extracted once, at upload, into named parts. The model never sees the file itself. It sees a catalog of parts and reads the ones it needs through tools. This page is what that split required, and the bugs that shaped each piece.
 
-The safe mental model is:
+The feature lets a user upload a file to the same analytics agent as the rest of the series, then ask about it, reproduce its charts and tables, and get the page a number came from. The agent already queries governed data sources (text-to-SQL agents over a warehouse, and a third-party market-data panel). Now it also has to read whatever a user drops into the chat, such as a 30-slide deck, a workbook with formulas or a scanned PDF. It took about six weeks and roughly fifty pull requests, most of them bug fixes. [Case study 2](case-study-2-files-across-turns.md) covers the problems that only show up across turns.
 
-> Extract **eagerly at upload**. Read **lazily through tools**. The file never rides in the prompt; the model sees a catalog and asks for parts by name.
+Two lessons from it are less obvious than the split. A rule the model ignored in the system prompt worked once the same rule came back inside a tool result. And for numbers, a missing chart point is safe in a way a guessed one is not, which decided how every parser behaves.
 
 ## Where do you start?
 
@@ -40,8 +40,8 @@ flowchart LR
   EV --> CIT[Cards and citations]
 ```
 
-!!! tip "Interview move"
-    Say early that extraction is eager and reading is lazy, then defend it. Eager extraction gives one parse per file and a fast, deterministic read path. Lazy tool reads keep the file out of every prompt. The first design injected the whole file through middleware. It was rejected because it re-sent the file on every turn and on every step of the agent loop. That is the same trade [Step 8d](step-8d-carryover-and-data-manifest.md) makes for carried results: give the model an index, not a copy.
+!!! tip "Why extract eagerly and read lazily"
+    Eager extraction gives one parse per file and a fast, deterministic read path. Lazy tool reads keep the file out of every prompt. It is the same trade [Step 8d](step-8d-carryover-and-data-manifest.md) makes for carried results, where the model gets an index instead of a copy.
 
 ## Requirements, and the questions that change the design
 
@@ -112,7 +112,7 @@ class Grid:                       # raw strings; the header is a CANDIDATE, neve
     header_candidates: tuple[HeaderCandidate, ...]  # (row, score)
 ```
 
-Three choices in those types are worth defending out loud.
+Three choices in those types need a reason.
 
 **Part names are strings with a grammar.** `slide:N:chart:K`, `page:N:table:K`, `sheet:X:picture:N`. One pattern across every format means a single tool argument can address anything, `a|b|c` batch reads work for free, and the name is a stable key for identity and citations.
 
@@ -120,7 +120,9 @@ Three choices in those types are worth defending out loud.
 
 **`unsupported` is a list of flags, not an exception.** `too-large`, `picture-read-failed`, `chart-names-only-on-slide-picture`. The agent reads these in the catalog and can say "slide 12 is an image I couldn't read." One failed part never fails the whole upload.
 
-Two more shapes matter later. The **evidence record** is one entry in the `source_results` state channel per part read, deliberately shaped like a governed-source result so charts and citations treat files and sources the same way. `FileContext` is request-scoped: rebuilt every turn, never persisted, never cached.
+Two more shapes matter later. The **evidence record** is one entry in the `source_results` state channel per part read, deliberately shaped like a governed-source result so charts and citations treat files and sources the same way. `FileContext` is request-scoped. It is rebuilt every turn, never persisted and never cached.
+
+**Principle · Model the Domain.** Name the unit the system actually reasons about. "The file" was the wrong noun, because nothing reads, cites or charts a whole file. Making the part a type with a name grammar gave the tools one argument shape, citations a stable key, and failures a place to live (`unsupported`) without failing the upload.
 
 ## Storage layout: one prefix per chat, manifest written last
 
@@ -132,14 +134,62 @@ chats/{user}/{chat_id}/
     pictures/slide:3.png               capped PNGs for view_picture
     parts/slide:4:chart:1.parquet      one pre-parsed grid per tabular part
     chunks.jsonl                       text chunks for find
-    probe.json                         the manifest — written LAST
+    probe.json                         the manifest, written last
 ```
 
-Two patterns carry the weight.
+Two patterns make the store safe without a database.
 
 **Commit marker.** `probe.json` is written last. Every reader requires a manifest whose `attachment_id` matches, so an upload that crashed halfway is invisible: there is nothing to claim and nothing to read. The same check doubles as the authority check on claim and on download.
 
-**Deterministic id.** `attachment_id = uuid5(chat_id, user_id, client_upload_id, filename)`. A client retry of the same upload overwrites the same prefix instead of leaving an orphan. There is deliberately no content hash: re-uploading the same bytes with a new client id gives a new attachment, which is what "re-upload and start again" should do.
+**Deterministic id.** `attachment_id = uuid5(chat_id, user_id, client_upload_id, filename)`. A client retry of the same upload overwrites the same prefix instead of leaving an orphan. There is deliberately no content hash. Re-uploading the same bytes with a new client id gives a new attachment, which is what "re-upload and start again" should do.
+
+??? tip "New to this? A commit marker"
+
+    A write that touches many objects can crash halfway. A commit marker is one small object written last, and readers treat the write as existing only if the marker is there. A crash before the marker leaves nothing a reader can see, so there is nothing to clean up.
+
+    === "Python"
+
+        ```python
+        store = {}
+
+        def upload(att_id, parts, crash_before_manifest=False):
+            for name, rows in parts.items():
+                store[f"{att_id}/parts/{name}"] = rows
+            if crash_before_manifest:
+                return                                  # the process died here
+            store[f"{att_id}/probe.json"] = {"attachment_id": att_id}
+
+        def readable(att_id):
+            manifest = store.get(f"{att_id}/probe.json")
+            return manifest is not None and manifest["attachment_id"] == att_id
+
+        upload("a1", {"sheet:Data": [[1, 2]]})
+        upload("a2", {"sheet:Data": [[3, 4]]}, crash_before_manifest=True)
+        print(readable("a1"), readable("a2"))           # True False
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        const store = new Map();
+
+        function upload(attId, parts, crashBeforeManifest = false) {
+          for (const [name, rows] of Object.entries(parts)) {
+            store.set(`${attId}/parts/${name}`, rows);
+          }
+          if (crashBeforeManifest) return;              // the process died here
+          store.set(`${attId}/probe.json`, { attachment_id: attId });
+        }
+
+        function readable(attId) {
+          const manifest = store.get(`${attId}/probe.json`);
+          return manifest !== undefined && manifest.attachment_id === attId;
+        }
+
+        upload("a1", { "sheet:Data": [[1, 2]] });
+        upload("a2", { "sheet:Data": [[3, 4]] }, true);
+        console.log(readable("a1"), readable("a2"));    // true false
+        ```
 
 Step through one upload, including a second one that crashes halfway:
 
@@ -201,9 +251,11 @@ Trade-offs worth naming:
 4. **Dispatch to one prober per kind.** A `PROBES` dict maps each kind to its prober. *A kind missing from the map is a `KeyError`, never a fall-through to another format's parser.*
 5. **Read pictures best-effort.** A vision model transcribes charts and scanned pages, 8 in parallel. A failed read flags that one picture; the upload still succeeds.
 6. **Write parts, then the manifest.** Commit marker last.
-7. **Return a chip.** `"PowerPoint, 20 slides, 1 picture could not be read"` — the user sees failures before they ask.
+7. **Return a chip.** `"PowerPoint, 20 slides, 1 picture could not be read"`. The user sees failures before they ask.
 
 The vision prompt is narrow on purpose. It asks the model to copy the visible words, then write one `label<TAB>number-as-printed` line per value, *never estimating values from bar or slice sizes.* Two or more parsed number lines become a two-column grid. A chart whose numbers aren't printed stays text, and the agent says so.
+
+**Principle · Boundary Discipline.** Do the distrust once, where outside data crosses in. The upload handler caps the size, sniffs the kind from the bytes, guards the parsers and refuses kinds it has no prober for, so nothing past the manifest has to wonder what a file really is. The same idea holds on the way out. The governed sources cannot see uploads, so a check in code refuses any source question that names a file, instead of trusting the prompt rule alone.
 
 ## Per-format readers: where the real effort went
 
@@ -246,7 +298,7 @@ The reader never calculates. It opens the workbook once with `data_only=True` fo
 
 Macros are detected and never run. External links are listed in the catalog and never followed.
 
-Why not evaluate formulas with a Python formula engine? Such an engine re-implements Excel and can disagree with it in edge cases, while a cached value is exactly what the author saw. *Show what the author saw, and compute anything else explicitly, with a record of how.*
+Why not evaluate formulas with a Python formula engine? Such an engine re-implements Excel and can disagree with it in edge cases, while a cached value is exactly what the author saw. So the reader shows what the author saw, and anything else is computed explicitly, with a record of how.
 
 !!! warning "A design gap worth admitting"
     `formula_cells` and `uncached_formulas` are stored in the manifest, but neither the chip nor the catalog shows them. The model only finds out when it meets `=SUM(...)` in a cell. A better design flags the part ("12 formulas have no saved result") so the agent plans a `run_python` call up front, and the user knows to re-save in Excel.
@@ -257,7 +309,7 @@ Why not evaluate formulas with a Python formula engine? Such an engine re-implem
 
 ## The tools, and exactly what each returns
 
-The model chooses its next step only from what the last tool returned. **So the return shape is the API.**
+The model picks its next step from what the last tool returned, so the return shape is the real API.
 
 | Tool | What it does |
 | --- | --- |
@@ -281,7 +333,7 @@ Every tool returns a small **pointer** to the model, and writes the full evidenc
 }
 ```
 
-Four rules came out of production:
+Four rules came out of production.
 
 **The pointer tells the model what to do next.** `not_read` lists unread parts. `next_offset` pages long text. `charts_to_name` carries the instruction about unnamed charts. The listing is where the agent plans its reads, so an instruction placed there works better than the same rule in the system prompt. A system-prompt rule about unnamed charts did not change the agent's behaviour; the same rule moved into the tool result did.
 
@@ -321,6 +373,8 @@ UPLOADED_FILE_RULES (version: 3f9a1c)
 
 **Versioning lesson.** The file-rules version was bumped by hand from v1 to v23, and parallel branches bumped to the same number four times. Derive the prompt version from a content hash, and put it in trace metadata so evals can diff runs by prompt.
 
+**Principle · Guard the Context Window.** Keep bulk out of the prompt and give the model pointers. The file stays in the object store, the full evidence goes to `source_results`, and the model sees a catalog, a pointer with a next step, and file rules only on turns that have a file. A turn without a file costs exactly what it did before the feature existed.
+
 ## Review checklist
 
 - Is the unit of reasoning a named part, with one name grammar across formats?
@@ -346,4 +400,4 @@ UPLOADED_FILE_RULES (version: 3f9a1c)
     ??? success "Answer"
         The grid shows the formula text, and the number parser leaves it as text, so nothing wrong is charted or quoted. The agent should not guess a total. It calls `run_python` over `sheet:Budget` to sum C2:C40, and the result enters state as *derived* evidence with a Method row and lineage back to `file:…:sheet:Budget`. The user sees the total plus a card that says it was calculated, not read from the file. A better design would also have flagged "N formulas have no saved result" in the catalog, so the agent planned that call before reading.
 
-*Next: [Case study 2 · Files across turns](case-study-2-files-across-turns.md) — the file is read; now keep it straight across follow-ups, parallel reads and two agent modes.*
+*Next: [Case study 2 · Files across turns](case-study-2-files-across-turns.md), which keeps the file straight across follow-ups, parallel reads and two agent modes.*
