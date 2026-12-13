@@ -22,6 +22,55 @@ The default rule is [`LastValue`](glossary.md#lastvalue-the-footgun): the latest
 
 **"I did not write this key" does not mean "clear this key." It means "keep the old value."** In an ordinary request handler, a variable you don't set is empty. In a checkpointed graph, a key you don't write is *stale*.
 
+??? tip "New to this? Reducers, and why an unwritten key stays"
+
+    A **reducer** is a small function that decides how a new write combines with the value already saved. "Replace it" is one reducer. "Add to the list" is another. A graph runs the reducer only for keys the current turn actually wrote. Every other key keeps what the last turn saved.
+
+    === "Python"
+
+        ```python
+        def last_value(old, new):     # the new write replaces the old value
+            return new
+
+        def append(old, new):         # the new write is added to the old list
+            return old + new
+
+        REDUCERS = {"raw_question": last_value, "messages": append}
+
+        def merge(saved, update):
+            state = dict(saved)                   # start from what was saved
+            for key, value in update.items():     # only keys this turn wrote
+                state[key] = REDUCERS[key](saved.get(key), value)
+            return state
+
+        saved = {"raw_question": "sales in Germany", "messages": ["sales in Germany"]}
+        turn = {"messages": ["sales in France"]}  # this turn never wrote raw_question
+        print(merge(saved, turn))
+        # raw_question is still "sales in Germany"
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        const lastValue = (old, next) => next;          // the new write replaces the old value
+        const append = (old, next) => [...old, ...next]; // the new write is added to the old list
+
+        const REDUCERS = { raw_question: lastValue, messages: append };
+
+        function merge(saved, update) {
+          const state = { ...saved };                    // start from what was saved
+          for (const [key, value] of Object.entries(update)) { // only keys this turn wrote
+            state[key] = REDUCERS[key](saved[key], value);
+          }
+          return state;
+        }
+
+        const saved = { raw_question: "sales in Germany", messages: ["sales in Germany"] };
+        const turn = { messages: ["sales in France"] };  // this turn never wrote raw_question
+        console.log(merge(saved, turn));
+        // raw_question is still "sales in Germany"
+        ```
+
 Here is the France/Germany bug as a state trace:
 
 ```text
@@ -118,7 +167,7 @@ In the production deep agent, the main channels behaved like this:
 
 The approval decision is missing from this table on purpose. As described above, it lives in checkpoint pending writes, and the worker drains it when the paused `interrupt()` resumes.
 
-The function that decides how a write combines with the old value is called a **reducer**. LangChain's Deep Agents keeps the same model and protects one key for you: a custom state schema has to subclass `DeepAgentState`, which keeps its built-in reducer on `messages`, so message history always appends no matter what keys you add. Every other key you add is yours to decide, and a key you add without a reducer is `LastValue`.
+The function that decides how a write combines with the old value is called a **reducer**. LangGraph's own `MessagesState` shows both kinds side by side: its `messages` key has an append reducer (`add_messages`), so history always grows, and any key you add without a reducer is `LastValue`.
 
 **Principle · Model the Domain.** Pick a reducer instead of ad hoc mutation, and let the access pattern choose it. `step_status` is a merge because parallel branches update different plan steps in the same step of the graph. A `LastValue` there would let one branch erase another's status.
 
