@@ -22,7 +22,7 @@ The default rule is [`LastValue`](glossary.md#lastvalue-the-footgun). The latest
 
 ??? tip "New to this? Reducers, and why an unwritten key stays"
 
-    A **reducer** is a small function that decides how a new write combines with the value already saved. "Replace it" is one reducer. "Add to the list" is another. A graph runs the reducer only for keys the current turn actually wrote. Every other key keeps what the last turn saved. (In LangGraph, `LastValue` is a channel rather than a reducer, and unlike `last_value` below it raises an error if two nodes write the key in the same step.)
+    A **reducer** is a small function that decides how a new write combines with the value already saved. "Replace it" is one reducer. "Add to the list" is another. A graph runs the reducer only for keys the current turn actually wrote. Every other key keeps what the last turn saved. (In LangGraph, `LastValue` is a channel rather than a reducer, and unlike `last_value` below it raises an error if two nodes write the key in the same super-step.)
 
     === "Python"
 
@@ -116,11 +116,123 @@ So each key needs two answers:
 
 The two are independent. `plan` and `raw_question` use the same channel type, `LastValue`, with opposite lifetimes. The approved plan is meant to outlive the turn that made it, so a follow-up turn must not replace it. The raw question describes only this turn, so every turn must replace it. `source_results` appends, and it lives for the whole thread on purpose, because later turns reuse earlier evidence.
 
-A key whose lifetime is "this turn" has to be written on every turn, whatever its merge rule. And an appending key cannot be cleared by writing to it, because a write only adds. If a turn-scoped value has to start empty, give it a reducer that understands a reset value, or keep it in a separate key that is replaced each turn.
-
-**Principle · Foundational Thinking.** Get the data shapes right before writing logic. Before any node reads a key, decide two things: how a write merges, and whether the value belongs to this turn or the whole conversation.
+A key whose lifetime is "this turn" has to be written on every turn, whatever its merge rule. And an appending key cannot be cleared by writing to it, because a write only adds. If a turn-scoped value has to start empty, write it with LangGraph's `Overwrite`, which bypasses the reducer, or keep it in a separate key that is replaced each turn.
 
 Two later wrong-country bugs look the same from outside but have different causes. In [Step 2](step-2-context-injection.md), nothing is stale: a current account default outranks the country the user just typed. In [Step 8](step-8-orchestrator-prompt.md#the-case-that-has-to-be-both), the model resolves the right country at plan time, and a default injected again after approval pulls execution back to the wrong one.
+
+## Designing the schema, one key at a time { #designing-the-schema }
+
+This is the order of thinking that produces the schema, so you can repeat it on a graph of your own. [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md#super-steps) covers the LangGraph terms it uses.
+
+**1. Read what the framework promises.** Three facts decide how writes meet.
+
+- A graph runs in **super-steps**. In the words of the [Graph API docs](https://docs.langchain.com/oss/python/langgraph/graph-api), "Nodes that run in parallel share one super-step. Nodes that run in sequence use separate super-steps." Graph structure and routing decide which nodes share one, not thread timing. A given path clashes every time or never. With conditional edges, `Send` or parallel tool calls, the path depends on state or on the model's output, so a run that took one path tells you nothing about another.
+- "With no reducer, updates overwrite the previous value" (same page). A key with no reducer that gets two writes in one super-step, from two nodes, a fan-out or one node returning several `Command` updates, fails with `InvalidUpdateError`. LangGraph's [INVALID_CONCURRENT_GRAPH_UPDATE](https://docs.langchain.com/oss/python/langgraph/errors/INVALID_CONCURRENT_GRAPH_UPDATE) page explains it.
+- With a checkpointer, a key that nothing writes keeps last turn's value. That is the France and Germany trace above.
+
+**2. Trace who reads and writes what.** List the actors in one turn and mark what each writes. This agent is a model-and-tools loop ([Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md#the-agent-loop)). When the model asks for several tools in one message, each tool call runs as its own task in the same super-step, and tools write state by returning `Command(update=...)`.
+
+| Actor | Writes | Reads |
+|---|---|---|
+| The turn's input | `raw_question`, `user_context`, the user message | |
+| The model | its reply in `messages` | `messages`, with context built from the other keys |
+| `submit_plan`, the one tool that may write the plan | `plan`, its tool message in `messages` | |
+| Each retrieval call, several in one round | its results in `source_results`, its plan step in `step_status`, its tool message in `messages` | `plan` |
+| The exit path that writes the report | | `plan`, `source_results` for the current cycle |
+
+A key that two actors can write in the same super-step needs a reducer. Here that means results, statuses and messages, because one round can hold several retrieval calls. `plan` has one writer, and it stays safe only while the model never calls `submit_plan` twice in one message. If it did, the run would raise `InvalidUpdateError`, so that is a promise the model keeps and the schema cannot enforce.
+
+**3. Ask the two questions from the previous section.** Should a write replace or add? Does the value describe this turn, one plan, or the whole conversation?
+
+| Key | Same super-step? | Replace or add | Lifetime | If you choose wrong |
+|---|---|---|---|---|
+| `raw_question` | No | Replace | One turn | Not written on a turn, it answers last turn's question, with no error |
+| `user_context` | No | Replace | One turn | The same |
+| `messages` | Yes, parallel tool calls | Add, update by id | Conversation | No reducer: parallel tool messages raise `InvalidUpdateError`, and sequential ones lose history |
+| `plan` | Only if the model calls `submit_plan` twice in one message | Replace | Until a new question | Written every turn, it would wipe the approved plan on follow-ups. Readers must also check which turn made it ([Step 3](step-3-planning-and-human-approval.md)) |
+| `source_results` | Yes, parallel retrievals | Append | Conversation | No reducer: parallel retrievals raise `InvalidUpdateError`, and sequential ones silently replace each other |
+| `step_status` | Yes, one write per plan step | Merge by plan step | One plan | No reducer: `InvalidUpdateError` when two retrievals finish one round. A list instead of a dict: no current status without a scan |
+
+**4. Read the merge rule off the answers.** Several writers in one super-step need a reducer. Growing history appends. One slot per owner merges by key. One owner with one current value replaces. A one-turn lifetime means the key is written every turn, which is why the factory further down exists. A bounded lifetime on a merging key needs a way to reset.
+
+- `messages` adds with `add_messages` rather than plain list addition, because, in the docs' words, `operator.add` "only appends, so it cannot update an existing message in place during human-in-the-loop edits".
+- `step_status` merges dicts with `operator.or_`. That is safe only because each retrieval writes its own plan step id. Two writes to the same id in one super-step would keep one value, with no error.
+- `step_status` also shows the cost of the lifetime question. A merge never removes a key, and step ids are ordinal (`step-1`, `step-2`, [Step 4](step-4-identifiers.md)), so every new plan reuses them. Without a reset, a new plan would start with the old plan's statuses. Two fixes work. Key the dict by plan id and step id, or write `Overwrite({})` when a new plan is approved.
+
+**5. See the failure that is quiet.** With no reducer, two writes in one super-step raise an error on the runs that take that path, but two writes in consecutive super-steps silently keep only the last. Here two retrievals run one after another with no reducer on `source_results`:
+
+=== "Python"
+
+    ```python
+    import operator
+    from typing import Annotated, TypedDict
+    from langgraph.graph import StateGraph, START, END
+
+    def build(results_type):
+        class S(TypedDict):
+            source_results: results_type
+
+        g = StateGraph(S)
+        g.add_node("sales", lambda s: {"source_results": ["sales rows"]})
+        g.add_node("market", lambda s: {"source_results": ["market rows"]})
+        g.add_edge(START, "sales")
+        g.add_edge("sales", "market")   # one after the other: two super-steps
+        g.add_edge("market", END)
+        return g.compile()
+
+    print(build(list[str]).invoke({"source_results": []}))
+    # {'source_results': ['market rows']}   the sales rows are gone, no error
+
+    print(build(Annotated[list[str], operator.add]).invoke({"source_results": []}))
+    # {'source_results': ['sales rows', 'market rows']}
+
+    # the test that catches it
+    assert len(build(list[str]).invoke({"source_results": []})["source_results"]) == 1
+    ```
+
+=== "JavaScript"
+
+    ```javascript
+    import { StateGraph, Annotation, START, END } from "@langchain/langgraph";
+
+    function build(results) {
+      const State = Annotation.Root({ source_results: results });
+      return new StateGraph(State)
+        .addNode("sales", () => ({ source_results: ["sales rows"] }))
+        .addNode("market", () => ({ source_results: ["market rows"] }))
+        .addEdge(START, "sales")
+        .addEdge("sales", "market")   // one after the other: two super-steps
+        .addEdge("market", END)
+        .compile();
+    }
+
+    console.log(await build(Annotation()).invoke({ source_results: [] }));
+    // { source_results: [ 'market rows' ] }   the sales rows are gone, no error
+
+    const append = Annotation({ reducer: (old, next) => old.concat(next), default: () => [] });
+    console.log(await build(append).invoke({ source_results: [] }));
+    // { source_results: [ 'sales rows', 'market rows' ] }
+    ```
+
+The JavaScript uses top-level `await`, so run it as an ES module (a `.mjs` file). The concurrent version, two nodes in one super-step and `InvalidUpdateError`, is in [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md#super-steps).
+
+**6. Write the schema** (simplified: the real state has more keys).
+
+```python
+class DeepState(TypedDict):
+    plan: NotRequired[dict[str, Any]]        # replace, written only by submit_plan
+    raw_question: NotRequired[str]           # replace, written every turn
+    user_context: NotRequired[str]           # replace, written every turn
+    messages: Annotated[list[AnyMessage], add_messages]          # add, update by id
+    source_results: Annotated[list[SourceResult], operator.add]  # append (first version)
+    step_status: Annotated[dict[str, str], operator.or_]         # merge by plan step
+```
+
+`source_results` started as plain `operator.add`. [Case study 2](case-study-2-files-across-turns.md) replaces it with a reducer that keeps each turn's evidence once and, for one-pass turns, only the last few data turns per market. The reducer changed, and the need for one did not.
+
+[Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable), an open-source durable agent harness, answers the same questions by a different route. This agent does not use it. Its README says "All changes go through one line of atomic commits", so within one process two writes never meet, though each commit's own code still decides whether to replace or add. Across processes it requires that "One process writes a storage at a time; there is no cross-process locking", which leaves the host to enforce it, as [Step 6](step-6-distributed-locks.md) does here with one worker per conversation. Its conversation entries "never change once committed", which is stricter than `add_messages`. And each typed document declares its lifetime in the type, with a scope, a history setting and what a fork of the conversation starts with. LangGraph instead lets the tool calls of one round write in the same super-step, so the schema has to answer the merge question itself.
+
+**Principle · Foundational Thinking.** Get the data shapes right before writing logic, trace every access pattern, and ask what concurrent actors share. For every key, settle who writes it, whether two writes can share a super-step, whether a write replaces or adds, and how long the value lives, before any node reads it.
 
 ## State versus checkpoint
 
@@ -137,40 +249,9 @@ How a node's return value becomes something a later request can resume from:
 4. A later HTTP request arrives with the same `thread_id`.
 5. LangGraph reloads state from the checkpoint and carries on.
 
-A checkpoint also holds **pending writes**. These are the writes of nodes that finished inside a step that did not complete, plus special entries for interrupts, errors and resume values. They are not part of `get_state().values`.
+A checkpoint also holds **pending writes**. These are the writes of nodes that finished inside a super-step that did not complete, plus special entries for interrupts, errors and resume values. They are not part of `get_state().values`.
 
 Our approval path uses that area directly. When a human approves a plan, the API writes the resume decision into the checkpoint's pending writes with `saver.put_writes()` and a `RESUME` entry, queues the run and returns `202`. A worker later resumes the paused [`interrupt()`](glossary.md#interrupt) with no new input and receives the decision. This relies on LangGraph internals: `RESUME` and the task id it uses are not public API, and they have moved between versions. The public route is `graph.invoke(Command(resume=...), config)`. If you need the same split between the request that approves and the worker that runs, you can store the decision in your own table and have the worker pass it in with `Command(resume=...)`. [Step 3](step-3-planning-and-human-approval.md) covers the approval flow.
-
-## Channel types: replace versus combine
-
-You choose the merge rule per key. Two kinds cover most keys:
-
-- **`LastValue`**: one current value. The active plan, the current raw question. A new write replaces the old.
-- **Reducer channels**: values that combine across writes. Message history uses `add_messages`, which adds messages by id, so history grows unless a message with the same id is replaced or removed.
-
-A simplified version of our state:
-
-```python
-class DeepState(TypedDict):
-    plan: NotRequired[dict[str, Any]]        # LastValue: replace
-    raw_question: NotRequired[str]           # LastValue: replace
-    user_context: NotRequired[str]           # LastValue: replace
-    messages: Annotated[list[AnyMessage], add_messages]  # reducer: add by id
-    source_results: Annotated[list[SourceResult], operator.add]  # reducer: append
-    step_status: Annotated[dict[str, str], operator.or_]  # reducer: merge dicts
-```
-
-| State key | Merge rule | Lifetime | Why |
-|---|---|---|---|
-| `messages` | add by id | conversation | A new user message must not erase history. |
-| `source_results` | append | conversation | Parallel retrievals merge without loss, and later turns reuse earlier evidence. |
-| `step_status` | dict merge | one plan | Parallel branches update different plan steps without overwriting each other. |
-| `plan` | `LastValue` | until a new question starts a new plan | Only the planning code writes it. A follow-up turn that did not make a new plan must not write it again. |
-| `raw_question`, `user_context` | `LastValue` | one turn | They describe the current question. If a turn omits them, the old question leaks forward. |
-
-`step_status` has to merge, not replace. Parallel branches update different plan steps in the same step of the graph, and LangGraph accepts only one write per `LastValue` key in a step. A `LastValue` there would fail the run with `InvalidUpdateError`.
-
-**Principle · Model the Domain.** Pick each key's merge rule from who writes it and when. Several branches writing at once need a merge. One owner writing one current value needs a replace.
 
 ## Writing required keys through one function { #turn-the-convention-into-an-api }
 
@@ -254,7 +335,7 @@ The problem is rarely that state is missing. Far more often, state exists but ha
 
 - Treating an omitted key as if it clears prior state (the France and Germany case).
 - Collapsing an explicit empty value into "not set" with `x or None` (the reset bug).
-- A key that several branches write in one step but that uses `LastValue`.
+- A key that several branches write in one super-step but that uses `LastValue`.
 - An appending key that is meant to start empty each turn but has no way to be cleared.
 - A long-lived key, such as `plan`, being written again by a later turn that did not create it.
 - Multiple nodes writing the same key with incompatible assumptions.

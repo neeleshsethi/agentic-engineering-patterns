@@ -117,7 +117,7 @@ Real LangGraph adds what the toy skips: edges that choose the next node at run t
 
 ## Super-steps
 
-A node becomes ready to run when a node with an edge leading to it finishes. Nodes that become ready at the same moment run together, in one **super-step**. LangGraph applies all their writes, then saves one checkpoint. So "a checkpoint after each step" means after each super-step.
+LangGraph runs a graph in rounds called **super-steps**. A node with an edge from a node that ran in one super-step is scheduled for the next, and everything scheduled for the same super-step runs together, whatever order its threads finish in. LangGraph applies all their writes, then saves one checkpoint. So "a checkpoint after each step" means after each super-step.
 
 Two writes to the same key in one super-step must be merged, so that key needs a reducer:
 

@@ -168,7 +168,7 @@ rebuild_artifacts
 read_file
 ```
 
-The allow-list enforces the boundary. Only plan-safe planning tools are reachable before approval, and only plan-gated retrieval or synthesis tools are reachable after approval. Sub-agent tools are not directly reachable by the orchestrator.
+The allow-list enforces the boundary. Only plan-safe planning tools are reachable before approval, and only plan-gated retrieval or synthesis tools are reachable after approval. Subagent tools are not directly reachable by the orchestrator.
 
 ## The whole run
 

@@ -29,7 +29,7 @@ The safe mental model is:
 
 Each section goes in the same order: the mistake, the options, what we chose and what it cost, the technique's standard name, and the principle behind the call. The names come from [LangChain's guide to context engineering in Deep Agents](https://docs.langchain.com/oss/python/deepagents/context-engineering), which ships several of these techniques as defaults, so each section says where we kept the default and where we changed it.
 
-> **Design questions:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · [When the requirements change, what do I do with the design I already have?](ch2-designing-a-deep-agent.md#when-requirements-change) · **Principles:** Boundary Discipline, Redesign From First Principles, Guard the Context Window, Test Behavior, Not Implementation, Prove It Works
+> **Design question:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Boundary Discipline, Redesign From First Principles, Guard the Context Window, Test Behavior, Not Implementation, Prove It Works
 
 [Capstone 1](capstone-1-nine-silent-failures.md) was about infrastructure that returned `200 OK` while the run went wrong. This page moves up a layer, to design. Two names recur below. A **table ref** such as `t1.1` means "the first table from turn 1", and a **chart id** such as `c1` means "the first chart in the chat". Code assigns both, and the model uses them to point at things.
 
@@ -155,7 +155,7 @@ The model never held the 10,000 rows. A saved chart stores code and no rows, and
 
 - **Context offloading.** Deep Agents offloads by size: a result over a threshold leaves the prompt, and a path and a preview stay behind. Here every table leaves the prompt as soon as it's stored, whatever its size, and the table list is the index.
 - **Compression.** Deep Agents compresses the conversation: when it nears 85% of the model's window, it summarizes the history and keeps the most recent part. The chart agent compresses one table at a time, when that table is over its budget. The design first sent big tables to the generic offload, which leaves a path and the first few rows. It shipped with a profile instead, because column types and ranges are what the model needs to design a chart. The first ten rows of 10,000 rows of sales show ten accounts and none of the range.
-- **Context isolation.** The chart agent is a sub-agent with its own context. Deep Agents' `task` tool starts a sub-agent in a fresh context and gets back one final report. Our chart agent's prompt is built by code from a fixed list: earlier questions and answers, the main agent's notes, this turn's tables, and the two lists. It hands back the charts that now exist.
+- **Context isolation.** The chart agent is a subagent with its own context. Deep Agents' `task` tool starts a subagent in a fresh context and gets back one final report. Our chart agent's prompt is built by code from a fixed list: earlier questions and answers, the main agent's notes, this turn's tables, and the two lists. It hands back the charts that now exist.
 
 **Principle: Redesign From First Principles.** Widening the window would have bolted the new requirement onto the old design. The useful question was what we'd build if "users refer back to any turn" had been an assumption from the start. The answer split storage from the prompt. **Guard the Context Window** shaped the rest: the prompt carries refs and summaries, and the bulk stays out.
 

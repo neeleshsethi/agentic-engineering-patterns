@@ -20,7 +20,7 @@ The running example is a research orchestrator over retail sales data. Identifie
 
 | Rule | Where it lives |
 |---|---|
-| The model may not call the sub-agent tool | Middleware removes the tool from each request. |
+| The model may not call the subagent tool | Middleware removes the tool from each request. |
 | Plan status and the refine count | Fields only the gate writes, with `model_copy`. |
 | `plan_id` and owner checks, one resume at a time | Endpoint checks and a DynamoDB claim ([Step 3](step-3-planning-and-human-approval.md)). |
 | No retrieval before the plan is approved | Prompt, and the gate's reply after a refine. No code blocks it. |
@@ -33,7 +33,7 @@ The fourth row is the one to remember. It is covered at the end of the next sect
 
 ## What code enforces, and what it does not
 
-The agent framework, Deep Agents, adds several tools by default. One of them, `task`, starts a sub-agent, and a sub-agent runs its retrievals outside the approval gate. Writing "Do not use `task`" in the prompt is fragile, because models occasionally use a tool they can see even when told not to. Middleware removes the tool from each model request instead:
+The agent framework, Deep Agents, adds several tools by default. One of them, `task`, starts a subagent, and a subagent runs its retrievals outside the approval gate. Writing "Do not use `task`" in the prompt is fragile, because models occasionally use a tool they can see even when told not to. Middleware removes the tool from each model request instead:
 
 ```python
 class AllowedToolsMiddleware(AgentMiddleware):
@@ -61,7 +61,7 @@ read_file          playbooks only, fenced by a guard middleware
 
 **Principle · Encode Lessons in Structure.** A lesson is a mistake you have already made once. The principle says to keep the rule that prevents it in code that runs, not in text the model has to obey.
 
-- **The mistake:** the framework offered the model `task`, and a sub-agent's retrievals skip the approval gate.
+- **The mistake:** the framework offered the model `task`, and a subagent's retrievals skip the approval gate.
 - **Where the rule lived:** a prompt line, "Do not use `task`".
 - **Where it lives now:** the middleware above, which takes the tool out of every model request.
 

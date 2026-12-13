@@ -44,7 +44,7 @@ def reduce_source_results(existing, new):
     ]
 ```
 
-This is a custom reducer, not the `operator.add` channel from [Step 4](step-4-identifiers.md). Plain append was fine while every result was unique. Files broke that assumption.
+This is a custom reducer, not the `operator.add` channel from [Step 1](step-1-state-and-checkpoints.md#designing-the-schema). Plain append was fine while every result was unique. Files broke that assumption.
 
 ### Rebuild versus re-query
 
@@ -338,4 +338,4 @@ Build in this order. Each step ends in something you can check before the next, 
     ??? success "Answer"
         Two. Both calls run concurrently against the state from before the message, so each check sees no earlier read and both write. The chart step then draws the table twice. The fix goes where the writes meet: the `source_results` reducer keys upload evidence by `(provenance_id, turn_id)` and keeps the first. Because the chart step reads the live stream's context rather than the checkpoint, the same function must run there too. A tool-level check is unsafe under parallel tool calls by construction.
 
-*Next: [Case study 3 · A chart agent that writes its own charts](case-study-3-chart-agent.md) — the redesign that replaced fixed chart types, pins and rebuild guards with one folder per chat and a chart sub-agent.*
+*Next: [Case study 3 · A chart agent that writes its own charts](case-study-3-chart-agent.md) — the redesign that replaced fixed chart types, pins and rebuild guards with one folder per chat and a chart subagent.*

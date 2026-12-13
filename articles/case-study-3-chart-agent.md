@@ -1,12 +1,12 @@
 ---
-summary: "Replace fixed chart types and rebuild guards with one folder per chat, a chart sub-agent that writes code, and refresh by recipe."
+summary: "Replace fixed chart types and rebuild guards with one folder per chat, a chart subagent that writes code, and refresh by recipe."
 ---
 
 # Case study 3 · A chart agent that writes its own charts
 
 > **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 6](primer-6-http-browsers-and-streaming.md) HTTP and streaming · [Primer 8](primer-8-storing-data.md) storing data.
 
-> **Design questions:** [Where are the boundaries, and who may write what?](ch2-designing-a-deep-agent.md#boundaries) · [When the requirements change, what do I do with the design I already have?](ch2-designing-a-deep-agent.md#when-requirements-change) · **Principles:** Redesign From First Principles, Boundary Discipline, Model the Domain
+> **Design question:** [Where are the boundaries, and who may write what?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Redesign From First Principles, Boundary Discipline, Model the Domain
 
 [Case study 2](case-study-2-files-across-turns.md) ended with a chart pipeline held together by rules: fixed chart types, a model that *pins* a table ref to a type, a classifier that guards rebuilds, and a 3-turn window over carried rows. Each rule fixed a real bug. Together they capped what charts could be. A user could not ask for a bar-plus-line combo across two turns, change a colour, or chart an insight that needed a computed column.
 
@@ -14,7 +14,7 @@ This page is the redesign: a **target architecture**, reviewed adversarially bef
 
 The safe mental model is:
 
-> **Code owns the data; the model owns the design.** Every table goes into one folder per chat with all its rows and the recipe that made it. A chart sub-agent writes chart code over any of those tables, before the answer is written. Refresh re-runs the recipes and keeps the same chart code.
+> **Code owns the data; the model owns the design.** Every table goes into one folder per chat with all its rows and the recipe that made it. A chart subagent writes chart code over any of those tables, before the answer is written. Refresh re-runs the recipes and keeps the same chart code.
 
 ## The short answer
 
@@ -26,7 +26,7 @@ Every table the conversation produces goes into **one folder per chat**, with al
 | --- | --- | --- | --- |
 | 1 | Main agent | LLM, exists | One `query_data` per turn (often several sources). Resolves "the second chart" from the on-screen list. Calls `make_charts` **before** writing the answer, then writes the answer with `{{chart:c6}}` markers. |
 | 2 | Chat folder | Code, replaces rows-in-checkpoint | Every table, every partition, full rows. How each was made: SQL and refresh rule, script and input refs, upload, or third-party panel. Every chart's code and versions. The checkpoint keeps only refs. |
-| 3 | Chart agent | LLM, new | A sub-agent on a strong model with its own context. Writes HTML + D3, any number of charts, over any tables from any turn. Looks at its own render before saving. |
+| 3 | Chart agent | LLM, new | A subagent on a strong model with its own context. Writes HTML + D3, any number of charts, over any tables from any turn. Looks at its own render before saving. |
 | 4 | Checks | Code | Safe code (no network, no `eval`). Every column it uses exists. Bars start at 0, one unit per axis. Numbers in text are bound to data. On failure, the errors go back to the agent once. |
 | 5 | Code sandbox | Code, reused | `run_python` reads any table by ref. Joins, totals and shares across sources and turns. Its output is a new table that keeps its script. |
 | 6 | Screen | Frontend, simpler | Each chart in a locked-down iframe. Real rows bound on load. Cards keyed by chart id, not position. A pin is a chart id. |
@@ -49,7 +49,7 @@ The split is the point. The LLM decides *what to draw and how it looks*. Code de
 | `make_charts(notes, target_charts[])` | Calls the chart agent before the answer is written. Returns the charts that now exist. | **New.** Replaces the rebuild tool and the post-answer chart step. |
 | `ask_user(question)` | Asks when "which chart?" is genuinely unclear. | Same. |
 
-### Chart agent (sub-agent, strong model)
+### Chart agent (subagent, strong model)
 
 | Tool | What it does |
 | --- | --- |

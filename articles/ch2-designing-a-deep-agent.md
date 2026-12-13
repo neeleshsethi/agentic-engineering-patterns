@@ -165,17 +165,17 @@ fact      provenance_id                     {source}:{plan_id}:{step_id}:{hash}
 
 Give every state key an explicit merge rule. Give the plan a state machine, and let code own its transitions.
 
-**Foundational Thinking.** Get the data shapes right before writing logic, trace every access pattern, and ask what concurrent actors share. The state schema is where this happens:
+**Foundational Thinking.** Get the data shapes right before writing logic, trace every access pattern, and ask what concurrent actors share. In LangGraph, graph structure and routing (here, how many tools the model calls in one message) decide which writes share a super-step, and a key with no reducer cannot take two writes in one super-step. So before any node exists, list what a turn carries and ask four questions of each key. Who writes it? Can two of those writes share a super-step? Should a write replace or add? Does the value live for one turn, one plan or the whole conversation? The answers pick the merge rule (excerpt):
 
 ```python
 class DeepState(TypedDict):
-    raw_question: NotRequired[str]                               # LastValue: replace
-    messages: Annotated[list[AnyMessage], add_messages]          # reducer: append
-    source_results: Annotated[list[SourceResult], operator.add]  # reducer: append
-    step_status: Annotated[dict[str, str], operator.or_]         # reducer: merge
+    raw_question: NotRequired[str]                               # one writer, one turn: replace
+    messages: Annotated[list[AnyMessage], add_messages]          # user, model, tools: add, update by id
+    source_results: Annotated[list[SourceResult], operator.add]  # parallel retrievals: append
+    step_status: Annotated[dict[str, str], operator.or_]         # one write per plan step: merge
 ```
 
-`step_status` is a merge because parallel branches update different plan steps in the same superstep. A `LastValue` there would raise `InvalidUpdateError` the moment two branches wrote in the same superstep. That is the concurrency question asked at the schema, before any branch exists.
+`step_status` is where the answer is merge rather than append. Each retrieval in a round owns one plan step, so the value is one slot per step, and with no reducer two retrievals finishing in one round raise `InvalidUpdateError`. [Step 1](step-1-state-and-checkpoints.md#designing-the-schema) walks through every key, including the quieter failure where sequential writes replace each other with no error.
 
 **Model the Domain.** Encode the domain in a structure, such as a state machine, a typed model or a lookup table, instead of scattered conditionals. The plan lifecycle is a state machine in code:
 
@@ -195,7 +195,7 @@ The model writes plan content only in DRAFT. The move to LOCKED happens in code,
 **What it broke.** Two things broke, and neither raised an error.
 
 - **The default beat the user.** A user asked for sales in Germany. The block of context above that message said "default country: Australia", and the model occasionally planned for Australia. Where the default sat was not the problem. Nothing had told the model which one wins.
-- **A visible tool got called.** The framework's built-in sub-agent tool stayed in the model's tool list, and the model sometimes called it. A sub-agent runs its retrievals outside the approval gate. A prompt sentence asking the model not to would only compete with the tool it can see.
+- **A visible tool got called.** The framework's built-in subagent tool stayed in the model's tool list, and the model sometimes called it. A subagent runs its retrievals outside the approval gate. A prompt sentence asking the model not to would only compete with the tool it can see.
 
 There was a quieter risk too. Some text in the context block came from conversation summaries. If a summary ever contained the block's closing tag, `[/User context]`, everything after it would read as the user's own instruction.
 
@@ -210,7 +210,7 @@ middleware before the call  chosen:   injected after the checkpoint is read, nev
 
 **Encode Lessons in Structure.** A lesson is a mistake you have already made once. The principle says to keep the rule that prevents it in code that runs, not in text someone has to obey.
 
-- **The mistake:** the model called the framework's sub-agent tool, whose retrievals skip the approval gate.
+- **The mistake:** the model called the framework's subagent tool, whose retrievals skip the approval gate.
 - **Where the rule lived:** one line in the system prompt, which the model could ignore.
 - **Where it lives now:** a middleware that removes the tool from every request, so the model is never offered it.
 
