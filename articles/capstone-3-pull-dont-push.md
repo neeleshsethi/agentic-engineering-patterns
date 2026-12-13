@@ -6,12 +6,12 @@ summary: "We pushed context at the model: digests of data, a growing transcript,
 
 > **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph · [Step 8d](step-8d-carryover-and-data-manifest.md) the data manifest.
 
-> **Design question:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Guard the Context Window, Boundary Discipline, Laziness Protocol
+> **Design question:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Guard the Context Window, Boundary Discipline, Laziness Protocol, Prove It Works
 
 A user is four turns into a chat with the analytics agent. Turn 2 pulled sales by account, 1,240 rows. Turn 3 ran a `run_python` script that ranked those accounts against a target. Now the user types:
 
 ```text
-Why did Hospital K drop out of the top 10 you showed me?
+Why did Account K drop out of the top 10 you showed me?
 ```
 
 To answer, the agent needs three things it no longer has in front of it: one row out of 1,240, the code turn 3 ran, and the ranking that code produced. The first version of the agent tried to have all of that in front of it already. It put summaries of every held table into the prompt, replayed the whole transcript, and added a middleware each time a turn went wrong. It answered this kind of question badly, and nobody could say why a given turn behaved the way it did.
@@ -67,36 +67,83 @@ Step through the opening question to see a pull in action:
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">3 · pull one row</span>
-      <div class="scrubber-caption">Hospital K's row sits somewhere in 1,240. The find filter searches the whole table first, then pages the matches, so one call finds it.</div>
-      <pre class="scrubber-item">read_result_rows(source="SALES_DB", turn=2, find="Hospital K")
+      <div class="scrubber-caption">Account K's row sits somewhere in 1,240. The find filter searches the whole table first, then pages the matches, so one call finds it.</div>
+      <pre class="scrubber-item">read_result_rows(source="SALES_DB", turn=2, find="Account K")
 | ACCOUNT    | NET_SALES | TARGET | VS_TARGET |
-| Hospital K | 3.9M      | 4.4M   | -11%      |   <span class="ok">← match at row 1,187, first call</span></pre>
+| Account K | 3.9M      | 4.4M   | -11%      |   <span class="ok">← match at row 1,187, first call</span></pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">4 · compute, don't guess</span>
       <div class="scrubber-caption">"Why did it drop out" needs the 10th-place cut-off. The model does not do arithmetic in its head. run_python computes it from the stored rows.</div>
       <pre class="scrubber-item">run_python(inputs=["t2.1"], code="… cutoff = ranked.VS_TARGET.iloc[9] …")
-→ 10th place: -4%   Hospital K: -11%, rank 17   <span class="ok">← figures from code</span></pre>
+→ 10th place: -4%   Account K: -11%, rank 17   <span class="ok">← figures from code</span></pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">5 · write the story</span>
       <div class="scrubber-caption">The model writes the prose: what matters, why, what to look at next. Every number in it came back from a tool this turn.</div>
-      <pre class="scrubber-item">"Hospital K finished 11% under target; the top 10 cut-off was -4%,
+      <pre class="scrubber-item">"Account K finished 11% under target; the top 10 cut-off was -4%,
  so it ranked 17th …"
 grounding: 3.9M seen · -11% seen · -4% seen · rank 17 seen   <span class="ok">← every figure traces</span></pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">The old way, same question</span>
-      <div class="scrubber-caption">The prompt held a digest of turn 2's table: totals and the top 20 rows. Hospital K wasn't in it, and the transcript replay showed the top 10 but not how it was made.</div>
-      <pre class="scrubber-item">digest: t2: 1240 rows, top 20 by NET_SALES …   <span class="warn">← Hospital K not in the digest</span>
-model: "Hospital K's sales fell sharply in the period …"   <span class="bad">✗ a guess, worded as a fact</span></pre>
+      <div class="scrubber-caption">The prompt held a digest of turn 2's table: totals and the top 20 rows. Account K wasn't in it, and the transcript replay showed the top 10 but not how it was made.</div>
+      <pre class="scrubber-item">digest: t2: 1240 rows, top 20 by NET_SALES …   <span class="warn">← Account K not in the digest</span>
+model: "Account K's sales fell sharply in the period …"   <span class="bad">✗ a guess, worded as a fact</span></pre>
     </div>
   </div>
 </div>
 
+??? tip "New to this? Passing a handle instead of the data"
+    A **handle** (or reference) is a short name that points at data kept somewhere else. Instead of giving a function the whole table, you give it the handle and a way to ask for one page. The caller's message stays the same size however big the table grows. **Pagination** means returning a bounded slice plus a note that more exists, so no single call returns everything.
+
+    === "Python"
+
+        ```python
+        store = {"t2.1": [{"account": f"Account {i}", "sales": i * 10} for i in range(1240)]}
+
+        def read_rows(ref, offset=0, limit=50, find=None):
+            rows = store[ref]
+            if find:
+                rows = [r for r in rows if find in r["account"]]
+            page = rows[offset:offset + min(limit, 100)]
+            more = len(rows) - offset - len(page)
+            return page, more
+
+        print(len("t2.1"), "characters to name 1,240 rows")
+        page, more = read_rows("t2.1", limit=3)
+        print(page[0], more)
+        page, more = read_rows("t2.1", find="Account 1187")
+        print(page, more)
+        ```
+
+        This prints `4 characters to name 1,240 rows`, then `{'account': 'Account 0', 'sales': 0} 1237`, then `[{'account': 'Account 1187', 'sales': 11870}] 0`. The search runs over the whole table before paging, so a row near the end comes back on the first call.
+
+    === "JavaScript"
+
+        ```javascript
+        const store = { "t2.1": Array.from({ length: 1240 }, (_, i) => ({ account: `Account ${i}`, sales: i * 10 })) };
+
+        function readRows(ref, { offset = 0, limit = 50, find = null } = {}) {
+          let rows = store[ref];
+          if (find) rows = rows.filter((r) => r.account.includes(find));
+          const page = rows.slice(offset, offset + Math.min(limit, 100));
+          const more = rows.length - offset - page.length;
+          return [page, more];
+        }
+
+        console.log("t2.1".length, "characters to name 1,240 rows");
+        let [page, more] = readRows("t2.1", { limit: 3 });
+        console.log(page[0], more);
+        [page, more] = readRows("t2.1", { find: "Account 1187" });
+        console.log(page, more);
+        ```
+
+        This prints `4 characters to name 1,240 rows`, then `{ account: 'Account 0', sales: 0 } 1237`, then `[ { account: 'Account 1187', sales: 11870 } ] 0`.
+
 Four moves make the pull design work.
 
-## 1 · Big results go to files, not the prompt
+## 1 · Big results go to files
 
 **The mistake.** A large tool result went into the conversation whole, and the whole transcript was replayed on the next turn. A 120,000-character file read rode along on every model call for the rest of the chat.
 
@@ -105,7 +152,7 @@ Four moves make the pull design work.
 **The choice.** **Context offloading.** A tool result too big for the prompt is written to a file. The model gets a short head and tail, plus the path, and reads more only if it needs to:
 
 - A result over about 80,000 characters goes to `/large_tool_results/<id>`.
-- When a turn finishes, its whole working goes to `/turns/turn-<n>.md`. A follow-up turn sees one index line per earlier turn and can read the file.
+- When a turn finishes, its whole working goes to `/turns/turn-<n>.md`. A follow-up turn sees one index line for each of the last three turns and can read the file.
 - Both live in object storage under the chat's `thread_id`. They never ride inside the checkpoint, and a chat can read only its own prefix.
 
 Each new question starts from a **cleared transcript**. The old messages are not replayed. What carries forward is the index of held data and the index of turn files ([section 5](#5-what-the-prompt-sees-of-earlier-turns)).
@@ -140,7 +187,7 @@ A turn file is plain markdown, written by code:
 
 **What it costs.** The model must decide to pull. A follow-up that needs turn 3's working costs one `read_file` call it didn't need before. And a turn file is how the work was done, not a data source: a figure in it is a figure as of that turn. That is why the turn index tells the model to take figures from the stored rows or fetch them again, never from the turn file.
 
-**Names for it.** **Context offloading** (Deep Agents does the same for single tool results over 20,000 tokens). **Progressive disclosure**: show a one-line description of everything, load the detail on demand. **Context compaction**: the cleared transcript is the extreme form, keeping no messages at all and rebuilding what matters from state.
+**Names for it.** **Context offloading** (Deep Agents does the same for single tool results over 20,000 tokens, which is roughly the same size as 80,000 characters). **Progressive disclosure**: show a one-line description of everything, load the detail on demand. **Context compaction**: the cleared transcript is the extreme form, keeping no messages at all and rebuilding what matters from state.
 
 **Principle · Guard the Context Window.** The prompt carries a pointer; the file carries the bytes.
 
@@ -152,8 +199,8 @@ A turn file is plain markdown, written by code:
 
 **The choice.** Every table the agent holds gets a stable reference, like `t3.2` (turn 3, second table), the turn-scoped id from [Case study 2](case-study-2-files-across-turns.md). The model doesn't need rows or a digest. It needs two things:
 
-1. A short list of refs and titles: *what do I hold?*
-2. A tool to fetch rows by ref: *show me rows 0–50 of `t3.2`.*
+1. A short list of what it holds, with refs and titles: *what do I hold?*
+2. A tool to fetch rows from any of it: *show me rows 0 to 50 of the sales table turn 3 fetched.* The tool takes the source and turn, which is how the carried-data line names a result.
 
 That tool is `read_result_rows`. Its properties are the ones worth copying:
 
@@ -161,8 +208,8 @@ That tool is `read_result_rows`. Its properties are the ones worth copying:
 | --- | --- |
 | **Code renders the table** as markdown. | The model pastes it and never retypes it, so cells can't drift. |
 | **Bounded pages**: 50 rows by default, 100 at most. | No call returns "everything". |
-| **A `find` filter** that searches the whole table first, then pages the matches. | A match at row 2,000 comes back on the first call, not the fortieth. |
-| **Literal matching.** | Precision over recall. A fuzzy match that returns the wrong account is worse than no match. |
+| **A `find` filter** that searches the whole table first, then pages the matches. | A match at row 2,000 comes back on the first call. Paging 50 rows at a time would take 41 calls. |
+| **Exact substring matching**, case-sensitive, with no fuzzy matching. | A fuzzy hit on the wrong account is worse than no hit. A substring can still match more than one account ("Account K" also finds "Account Kings"), so every match comes back in the page and the model sees them all. |
 | **Entitlement lives in the tool.** | It refuses reads outside the user's grant and never names a source the user can't see. |
 
 ```python
@@ -174,7 +221,7 @@ def read_result_rows(source: str, turn: int, *, offset: int = 0,
         return "No stored result for that source and turn."
     rows = table.rows
     if find:
-        rows = [r for r in rows if find in " ".join(map(str, r.values()))]   # literal
+        rows = [r for r in rows if find in " ".join(map(str, r.values()))]   # exact substring
     page = rows[offset: offset + min(limit, 100)]
     more = len(rows) - offset - len(page)
     return render_markdown(page, columns) + (f"\n{more} more rows: offset={offset + len(page)}" if more > 0 else "")
@@ -182,11 +229,11 @@ def read_result_rows(source: str, turn: int, *, offset: int = 0,
 
 A ref is also how the user's words reach the right object. "Make the second chart a bar" resolves to one ref, and the rebuild targets that ref only.
 
-**What it costs.** One tool call per value the model quotes from an older turn. And literal matching misses near-spellings: "St. Mary's" won't find "Saint Mary's". We accepted that. A miss tells the model to search differently; a fuzzy hit on the wrong row is a wrong number that looks right.
+**What it costs.** One tool call per value the model quotes from an older turn. And exact matching misses near-spellings: "St. Louis Supply" won't find "Saint Louis Supply". We accepted that. A miss tells the model to search differently; a fuzzy hit on the wrong row is a wrong number that looks right.
 
 **Names for it.** **Pass-by-reference** for context. **Pagination with server-side filtering.** **Authorization at the tool boundary.**
 
-**Principle · Boundary Discipline.** Entitlement is enforced in the one function every read goes through, not in a prompt sentence the model might not follow.
+**Principle · Boundary Discipline.** Entitlement is enforced in the one function every read goes through. A sentence in the prompt asking the model to respect access would hold only when the model follows it.
 
 ## 3 · Fewer middlewares, each with one job
 
@@ -203,18 +250,24 @@ A ref is also how the user's words reach the right object. "Make the second char
 | `CallCapMiddleware` | Caps model calls, and gives the **last call no tools**, so the run ends in an answer instead of "limit exceeded". |
 | `ToolFailureMiddleware` | Returns a tool's exception to the model as an error result, so the turn can still answer. |
 
-The test for any middleware you want to add:
+These four are the guards. The plumbing that offloads big results (section 1) and injects the two blocks in section 5 is middleware too. It doesn't patch a failure, so the same test doesn't apply to it.
+
+The test for any guard you want to add:
 
 > **Could a tool, or a line in the prompt, do this instead?** If yes, don't add it. If the rule must hold even when the model is wrong, it belongs in code, and a middleware is one place code can live.
 
 ```python
-class CallCapMiddleware:
-    def before_model(self, state, request):
-        calls = state["model_calls"] + 1
-        if calls >= self.cap:
+class CallCapMiddleware(AgentMiddleware):
+    def before_model(self, state, runtime):
+        return {"model_calls": state.get("model_calls", 0) + 1}   # count must reset each turn
+
+    def wrap_model_call(self, request, handler):
+        if request.state.get("model_calls", 0) >= self.cap:
             request = request.override(tools=[])   # last call: answer from what you have
-        return {"model_calls": calls}, request
+        return handler(request)
 ```
+
+LangChain's `ModelCallLimitMiddleware` already caps calls. The part worth copying is the last call with no tools: the model can only write an answer, so the user gets one.
 
 **What it costs.** Fewer guarantees in code. Behaviour that a middleware used to force, such as "read the file before asking a source", now depends on the prompt and the tool descriptions, and you need replays and evals to know it holds. One run-wide call cap is also blunter than per-tool budgets: a model that loops on one cheap tool burns the whole cap.
 
@@ -222,7 +275,7 @@ class CallCapMiddleware:
 
 **Principle · Laziness Protocol.** Every middleware is code someone has to read to understand a turn. Delete the ones a tool or a sentence can replace.
 
-## 4 · Tools do the facts, prose does the telling
+## 4 · Numbers come from tools
 
 **The mistake.** The model did arithmetic in its head and drew tables in markdown.
 
@@ -253,7 +306,7 @@ Today the check only **observes and scores**. It doesn't block or rewrite an ans
 
 A new question starts from a cleared transcript. Just before each model call, middleware puts up to two short blocks in front of the **latest human message**. They exist only inside that one request. They are rebuilt from state on every call, never written to the thread, and never checkpointed. ([Step 2](step-2-context-injection.md) covers where to inject; [Step 8d](step-8d-carryover-and-data-manifest.md) builds the first block.)
 
-The final message the model reads looks like this:
+The final message the model reads looks like this. It is a different chat from the opening one, picked because it shows a stale entry and an uploaded file:
 
 ```text
 [Carried data — data already fetched in earlier turns of this conversation,
@@ -290,7 +343,7 @@ How to read it:
 | `[Carried data …]` header | A short decision rule, then one line per held result, newest turn first | The model decides **reuse or re-fetch** from one line. It never needs the rows to decide. |
 | Entry fields | `turn`, `source`, `rows`, `period`, `cols`, `tables` (ref, title, drawn as), `age`, `asked` | Enough to match "the second chart" to a ref, and to know whether a column is already held. |
 | `tables: t3.1 "title" (shown as bar)` | Ref, title, and the type currently drawn | A rebuild can target one table, and the model sees what the user is looking at. |
-| `STALE (>24h)` | Older entries still render, marked, with the re-fetch instruction | Staleness is a policy the model reads, not a silent eviction. |
+| `STALE (>24h)` | Older entries still render, marked, with the re-fetch instruction | The model sees the old result and the rule for it. An entry that silently vanished would leave it guessing why. |
 | Clarification entries | Rendered with no columns or rows (`was a clarification, no reusable data`), or `AWAITING YOUR REPLY` while pending | A provisional table must never look reusable. |
 | `[Earlier turns …]` | A separate block, one line per earlier turn, newest first, last 3 kept | A turn file is *how* work was done, not data. It sits outside the carried-data block on purpose. |
 | `/turns/turn-<n>.md` | The whole turn, offloaded to object storage | The model opens it with `read_file` only when the new question builds on that turn. |
@@ -301,7 +354,7 @@ Design rules to copy from this format:
 2. **Put the decision rule next to the inventory.** The lines say what exists; the header says what to do about it.
 3. **Mark staleness and non-reusability in the line itself.** Don't make the model infer it from a timestamp.
 4. **Inject transiently.** Rebuild the block from state on every call and never store it in the thread. A stored copy goes stale and piles up, one more copy per turn.
-5. **Sanitise anything user- or model-written** that sits inside a sentinel. A title containing `[/Carried data]` would close the block early, so code replaces it. ([Step 2](step-2-context-injection.md) has the bug where this happened.)
+5. **Sanitise anything user- or model-written** that sits inside a sentinel. A title containing `[/Carried data]` would close the block early, so code replaces it.
 6. **Skip this turn's own fetches.** Only genuinely earlier turns are "carried". Listing this turn's fetch as earlier data makes the model reuse a table it is still building.
 7. **Keep the two blocks separate.** Held data and turn files answer different questions, and downstream code reads them separately.
 
@@ -329,8 +382,20 @@ Answer these in writing before you write code. Each answer becomes a section of 
 3. **How does it pull more?** Name the tool and its paging. If there is no way to pull, you haven't offloaded anything. You have deleted it.
 4. **Where do the bytes live, and who can read them?** Scope by chat or by user. Decide when they expire.
 5. **What must never come from the model?** Figures, table cells, entitlements, source names. Give each one to code.
-6. **What must hold even if the model is wrong?** Those are your only middlewares.
+6. **What must hold even if the model is wrong?** Those rules need code. A middleware is one place to put it.
 7. **How will you know it works?** Pick a trace, or an eval case, that fails today.
+
+## Working the questions on the opening example
+
+Here is how you would answer the seven questions for the agent at the top of this page, in the order you would meet them.
+
+1. **The big things.** List every tool and what it can return. A data query can return thousands of rows (turn 2 returned 1,240). `run_python` returns a small table but also code worth keeping. A file read can be 120,000 characters. Write the worst case next to each.
+2. **The prompt line.** For each big thing, ask what the model needs to decide *whether* to pull it. For a held table that is who fetched it (turn, source), how big it is (`rows`), what columns it has, and the ref and title the user sees on screen. That is the carried-data line in section 5. Nothing in it grows with the row count.
+3. **The pull.** Each prompt line needs a tool that can fetch what it points at. Table lines get `read_result_rows` with paging and `find`. Turn lines get `read_file`. If you write a prompt line with no tool behind it, the model can only guess.
+4. **Where the bytes live.** Rows stay in graph state, keyed by turn. Offloaded results and turn files go to object storage under the chat's `thread_id`, so one chat can't read another's, and they stay out of the checkpoint.
+5. **What never comes from the model.** Go through an answer like the Account K one and mark each kind of token: account names and figures come from rows, the cut-off comes from `run_python`, entitlement comes from the user's grant. Each mark is a tool's job.
+6. **What must hold when the model is wrong.** The model might call a framework tool it shouldn't, keep calling tools without end, or hit a tool that throws. And each turn must start from the right state whatever the model does. Those four needs are the four guards in section 3. Everything else on your list is a prompt line or a tool description.
+7. **How you'll know.** Take the Account K question as an eval case. Under the old design the digest lacked the row and the answer was a guess. Under the new one the grounding check should label every figure `seen`.
 
 ## Anti-patterns to catch in review
 
@@ -348,7 +413,7 @@ Answer these in writing before you write code. Each answer becomes a section of 
 | Decision | The mistake | What to do instead | Cost you accept | Technique · principle |
 | --- | --- | --- | --- | --- |
 | Big results | Kept whole in the conversation; transcript replayed | Offload to files; clear the transcript; index each turn | A `read_file` call when a follow-up needs old working | Context offloading, progressive disclosure · Guard the Context Window |
-| Tables | A digest of rows in the prompt; rows retyped | Refs in the prompt; `read_result_rows` with `find` | A tool call per quoted value; literal match misses near-spellings | Pass-by-reference, server-side filtering · Boundary Discipline |
+| Tables | A digest of rows in the prompt; rows retyped | Refs in the prompt; `read_result_rows` with `find` | A tool call per quoted value; exact match misses near-spellings | Pass-by-reference, server-side filtering · Boundary Discipline |
 | Middleware | One per failure | Keep only what must hold when the model is wrong | More behaviour lives in the prompt and needs evals | Guardrails as invariants · Laziness Protocol |
 | Facts | Model arithmetic and model-drawn tables | Tools compute; code renders; a grounding check scores | More tool calls; the check sees only literal figures | Tool-augmented computation, grounding · Prove It Works |
 
