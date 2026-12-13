@@ -8,24 +8,24 @@ summary: "Replace fixed chart types and rebuild guards with one folder per chat,
 
 > **Design question:** [Where are the boundaries, and who may write what?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Redesign From First Principles, Boundary Discipline, Model the Domain
 
+An adversarial review of this redesign found that refresh judged a table by the question on the current turn. The same SQL over the same months came out as rolling when the user had asked for "the last 3 months", and as static when the user asked to "combine turns 1 and 2". Whether a chart could refresh depended on how it was talked about later, not on how its data was made. The fix was to decide the refresh rule once, when the table is fetched, and store it with the table.
+
+That finding is a good summary of the whole page. Most of the redesign is about storing what a table *is* (its rows, scope and recipe) at the moment it is made, so nothing later has to infer it from conversation.
+
 [Case study 2](case-study-2-files-across-turns.md) ended with a chart pipeline held together by rules: fixed chart types, a model that *pins* a table ref to a type, a classifier that guards rebuilds, and a 3-turn window over carried rows. Each rule fixed a real bug. Together they capped what charts could be. A user could not ask for a bar-plus-line combo across two turns, change a colour, or chart an insight that needed a computed column.
 
-This page is the redesign: a **target architecture**, reviewed adversarially before it was built. [Case study 4](case-study-4-chart-agent-as-built.md) shows what it became once it shipped. The goal was charts as good as the interactive HTML charts a strong model writes by hand when you ask it in a chat window, with no fixed list of chart types, while refresh, multi-turn edits, combining tables from any turns, replicating an uploaded chart and charting an insight all keep working.
+This page is the redesign, a **target architecture** reviewed adversarially before it was built. [Case study 4](case-study-4-chart-agent-as-built.md) shows what it became once it shipped. The goal was charts as good as the interactive HTML charts a strong model writes by hand when you ask it in a chat window, with no fixed list of chart types, while refresh, multi-turn edits, combining tables from any turns, replicating an uploaded chart and charting an insight all keep working.
 
-The safe mental model is:
+## The design in brief
 
-> **Code owns the data; the model owns the design.** Every table goes into one folder per chat with all its rows and the recipe that made it. A chart subagent writes chart code over any of those tables, before the answer is written. Refresh re-runs the recipes and keeps the same chart code.
-
-## The short answer
-
-Every table the conversation produces goes into **one folder per chat**, with all its rows and a note of how it was made. The chart agent is a **tool the main agent calls before writing the answer**, so the answer can point at charts that really exist. The chart agent sees the whole conversation so far, every source's own answer, all rows of the tables it is working on, and a list of every table from every turn. It writes HTML + D3 over any of them, and joins tables or computes new ones with `run_python`. **Code supplies the numbers.** Refresh re-runs each table's recipe and keeps the same chart code.
+Code owns the data, and the model owns the design. Every table the conversation produces goes into **one folder per chat**, with all its rows and a note of how it was made. The chart agent is a **tool the main agent calls before writing the answer**, so the answer can point at charts that really exist. The chart agent sees the whole conversation so far, every source's own answer, all rows of the tables it is working on, and a list of every table from every turn. It writes HTML + D3 over any of them, and joins tables or computes new ones with `run_python`. **Code supplies the numbers.** Refresh re-runs each table's recipe and keeps the same chart code.
 
 ## The picture
 
 | # | Component | Kind | Job |
 | --- | --- | --- | --- |
 | 1 | Main agent | LLM, exists | One `query_data` per turn (often several sources). Resolves "the second chart" from the on-screen list. Calls `make_charts` **before** writing the answer, then writes the answer with `{{chart:c6}}` markers. |
-| 2 | Chat folder | Code, replaces rows-in-checkpoint | Every table, every partition, full rows. How each was made: SQL and refresh rule, script and input refs, upload, or third-party panel. Every chart's code and versions. The checkpoint keeps only refs. |
+| 2 | Chat folder | Code, replaces rows-in-checkpoint | Every table, every partition, full rows. How each was made: SQL and refresh rule, script and input refs, upload, or third-party provider. Every chart's code and versions. The checkpoint keeps only refs. |
 | 3 | Chart agent | LLM, new | A subagent on a strong model with its own context. Writes HTML + D3, any number of charts, over any tables from any turn. Looks at its own render before saving. |
 | 4 | Checks | Code | Safe code (no network, no `eval`). Every column it uses exists. Bars start at 0, one unit per axis. Numbers in text are bound to data. On failure, the errors go back to the agent once. |
 | 5 | Code sandbox | Code, reused | `run_python` reads any table by ref. Joins, totals and shares across sources and turns. Its output is a new table that keeps its script. |
@@ -33,7 +33,9 @@ Every table the conversation produces goes into **one folder per chat**, with al
 | 7 | Refresh | Code, extended | The refresh rule is decided when the table is fetched. Re-runs SQL, then scripts in order. Same columns: same code, new rows, no LLM. |
 | 8 | Backend and frontend | Other repos | Pins store chart id and version. Chat reload reads the folder. Per-type renderers are deleted. Ships in the same wave as the agent, with no feature flag. |
 
-The split is the point. The LLM decides *what to draw and how it looks*. Code decides *which rows exist, where they came from, whether the chart is honest, and how it refreshes*. That is the same boundary [Step 8](step-8-orchestrator-prompt.md) draws for the orchestrator: prompts express judgment; code enforces invariants.
+The LLM decides *what to draw and how it looks*. Code decides *which rows exist, where they came from, whether the chart is honest, and how it refreshes*. [Step 8](step-8-orchestrator-prompt.md) draws the same boundary for the orchestrator, where prompts express judgment and code enforces invariants.
+
+**Principle · Boundary Discipline.** The line between model and code runs exactly where trust changes. Everything the model writes (chart code, notes, titles) is checked by code on the way in: `save_chart` stamps the identity, the checks bind every number to a column, and the iframe runs the code without network access. Nothing the model writes is trusted to say which rows exist.
 
 ## Tools and prompts
 
@@ -81,7 +83,7 @@ t1.2  turn 1 · SALES_DB · "Brand A monthly sales"
       scope: BRAND=A, MARKET=M1, 2026-06 to 2026-11
       refresh: rolling, last 6 months · shown in: c2, c6
 
-t1.3  turn 1 · ACTIVITY_DB · "Territories by field visits"
+t1.3  turn 1 · ACTIVITY_DB · "Territories by sales visits"
       columns: TERRITORY (text), VISITS (number)
       scope: BRAND=A, MARKET=M1, 2026-09 to 2026-11
       refresh: rolling, last 3 months · shown in: c3
@@ -91,9 +93,9 @@ t2.1  turn 2 · ACTIVITY_DB · "Monthly call volume"
       scope: MARKET=M1, all brands, 2026-06 to 2026-11
       refresh: rolling, last 6 months · shown in: c4, c6
 
-t2.2  turn 2 · MARKET_PANEL · "Share of voice"
+t2.2  turn 2 · PROVIDER_API · "Share of voice"
       columns: BRAND (text), SOV_PCT (percent)
-      made by: panel answer (no SQL)
+      made by: provider answer (no SQL)
       scope: unknown (no SQL to read)
       refresh: static · shown in: c5
 
@@ -105,7 +107,7 @@ Charts on screen:
 #5 c5 v1  turn 2  "Share of voice"                donut  uses t2.2
 ```
 
-Notice what each entry carries that a bare table ref never did: **scope**, **completeness**, **how it was made**, **its refresh rule**, and **where it is shown**. Those five fields are what let the model reuse, edit and refresh without guessing. It is [Step 8d](step-8d-carryover-and-data-manifest.md)'s data manifest, grown up.
+Each entry carries five things a bare table ref never did: **scope**, **completeness**, **how it was made**, **its refresh rule**, and **where it is shown**. Those fields let the model reuse, edit and refresh without guessing. It extends [Step 8d](step-8d-carryover-and-data-manifest.md)'s data manifest.
 
 ### How the main agent picks the right chart
 
@@ -143,7 +145,7 @@ chats/{user}/{chat_id}/
   manifest.json            index of tables and charts
   tables/t1.1.parquet      full rows, every partition
   tables/t1.2.parquet
-  tables/t2.2.parquet      panel rows taken from its chart series
+  tables/t2.2.parquet      provider rows taken from its chart series
   tables/t3.1.parquet      built by run_python
   tables/t3.1.py           its script
   charts/c2/v1.html        chart code
@@ -171,6 +173,45 @@ chats/{user}/{chat_id}/
 - **Charts across tables are a list in `uses`.** The chart code loads every table it uses.
 - **One writer per kind of entry.** `query_data` and `run_python` add tables. `save_chart` adds charts and versions. Refresh adds new table and chart versions. Everything else reads.
 
+??? tip "New to this? A recipe, not a snapshot"
+
+    A table stored with the recipe that made it (SQL with a date window, or a script and its inputs) can be re-run later. A table stored as rows alone is a snapshot. A chart can refresh only if every table under it has a recipe that can be re-run.
+
+    === "Python"
+
+        ```python
+        tables = {
+            "t1.2": {"refresh": "rolling"},   # SQL over the last 6 months
+            "t2.1": {"refresh": "rolling"},
+            "t2.2": {"refresh": "static"},    # provider answer, no SQL
+        }
+        charts = {"c6": ["t1.2", "t2.1"], "c8": ["t1.2", "t2.2"]}
+
+        def refreshable(chart_id):
+            return all(tables[t]["refresh"] == "rolling" for t in charts[chart_id])
+
+        print(refreshable("c6"), refreshable("c8"))   # True False
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        const tables = {
+          "t1.2": { refresh: "rolling" },   // SQL over the last 6 months
+          "t2.1": { refresh: "rolling" },
+          "t2.2": { refresh: "static" },    // provider answer, no SQL
+        };
+        const charts = { c6: ["t1.2", "t2.1"], c8: ["t1.2", "t2.2"] };
+
+        function refreshable(chartId) {
+          return charts[chartId].every((t) => tables[t].refresh === "rolling");
+        }
+
+        console.log(refreshable("c6"), refreshable("c8"));   // true false
+        ```
+
+**Principle · Model the Domain.** The old pipeline's nouns were a table ref and a chart type, so refresh, edits and reuse each had to reconstruct facts the system had already thrown away. The redesign has two nouns that carry their own history. A table holds its rows, scope and recipe. A chart holds its code, the tables it uses and its versions. Every feature on this page reads one of those two records.
+
 ## Walkthrough: five turns and a refresh
 
 Step through the whole chat first: what the user sees, and what lands in the chat folder. The detail for each turn follows.
@@ -185,10 +226,10 @@ folder:  + t1.1 t1.2 t1.3   + c1 c2 c3 v1   <span class="ok">← rows and recipe
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">Turn 2 · two more</span>
-      <div class="scrubber-caption">A second source adds call volume and the panel&#x27;s share of voice. The panel has no SQL, so its table is stored as static.</div>
+      <div class="scrubber-caption">A second source adds call volume and the provider&#x27;s share of voice. The provider has no SQL, so its table is stored as static.</div>
       <pre class="scrubber-item">screen:  + c4 call volume (line) · c5 share of voice (donut)
 folder:  + t2.1 (rolling)
-         + t2.2 (static: panel answer, no SQL)   <span class="warn">← can never refresh</span></pre>
+         + t2.2 (static: provider answer, no SQL)   <span class="warn">← can never refresh</span></pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">Turn 3 · combine two turns</span>
@@ -230,7 +271,7 @@ screen:  c6 now Jul–Dec</pre>
   </div>
 </div>
 
-**Turn 1 — three charts.** *"Brand A, market M1: top 5 accounts by revenue, monthly sales for the last 6 months, and the top 5 territories by field visits."*
+**Turn 1, three charts.** *"Brand A, market M1: top 5 accounts by revenue, monthly sales for the last 6 months, and the top 5 territories by sales visits."*
 
 The main agent makes **one** `query_data` call routed to two sources. As each table arrives, code fetches every partition and writes it to the folder. The refresh rule is decided now, from this turn's question and the SQL, and stored with the table.
 
@@ -241,7 +282,7 @@ PUT tables/t1.3.parquet   5 rows   (ACTIVITY_DB)
 PUT manifest.json         + t1.1, t1.2, t1.3 with SQL and refresh rule
 
 Main agent receives (no rows):
-  SALES_DB answer: "Hospital A leads with €4.2M …"   tables: t1.1, t1.2
+  SALES_DB answer: "Account A leads with €4.2M …"   tables: t1.1, t1.2
   ACTIVITY_DB answer: "North had the most visits (412) …"   tables: t1.3
 ```
 
@@ -249,13 +290,13 @@ Then, **before writing anything**, the main agent calls the chart agent. It pass
 
 ```python
 make_charts(notes="One chart per ask: accounts, monthly trend, territories. "
-                  "Hospital A is the headline.",
+                  "Account A is the headline.",
             target_charts=[])
 ```
 
 The chart agent already has every row of `t1.1`–`t1.3` in its prompt, so it needs no tool call to see the data. It writes three charts, previews each, and saves them. The checks pass, and the main agent writes the answer around `{{chart:c1}}`, `{{chart:c2}}` and `{{chart:c3}}`.
 
-**Turn 3 — combine two turns.** *"Show sales and call volume together."* Sales is `t1.2` (turn 1, `SALES_DB`). Calls is `t2.1` (turn 2, `ACTIVITY_DB`). Same monthly grain, so the chart's own code joins them:
+**Turn 3, combine two turns.** *"Show sales and call volume together."* Sales is `t1.2` (turn 1, `SALES_DB`). Calls is `t2.1` (turn 2, `ACTIVITY_DB`). Same monthly grain, so the chart's own code joins them:
 
 ```js
 window.DATA.tables = {
@@ -273,9 +314,9 @@ Chart.render(ctx => {
 
 If the grains differed, the agent would call `run_python(inputs=[...])` to build a new table `t3.1` with a saved script, and chart that. Chart `c6` is saved with `uses: ["t1.2", "t2.1"]`: one chart across two turns and two sources.
 
-**Turn 4 — edit an old chart.** *"Make the accounts chart from the first answer a donut."* The main agent resolves `c1` from the chart list. The chart agent reads `c1`'s code and edits it, so the title, colours and data stay the same and only the form changes. It saves `c1 v2` under the **same id**, so any pin on `c1` follows.
+**Turn 4, edit an old chart.** *"Make the accounts chart from the first answer a donut."* The main agent resolves `c1` from the chart list. The chart agent reads `c1`'s code and edits it, so the title, colours and data stay the same and only the form changes. It saves `c1 v2` under the **same id**, so any pin on `c1` follows.
 
-**Turn 5 — reuse or fetch?** *"Show me sales per rep call each month."*
+**Turn 5, reuse or fetch?** *"Show me sales per rep call each month."*
 
 `t1.2` has monthly sales and `t2.1` has monthly calls. It looks like no fetch is needed. The agent must be sure before it skips `query_data`, so it reads the full recipe behind each candidate:
 
@@ -295,7 +336,7 @@ Need: Brand A sales / Brand A rep calls, by month, M1, Jun–Nov.
 
 t1.2 sales   measure ✓  brand A ✓  market ✓  months ✓  6 of 6 rows ✓  EUR ✓
 t2.1 calls   measure ✓  months ✓
-             brand ✗ — the SQL has no brand filter; these are calls for
+             brand ✗   the SQL has no brand filter; these are calls for
              every brand. The turn-2 answer says "rep calls in M1",
              not Brand A.
 
@@ -319,9 +360,9 @@ save(out[["MONTH", "SALES_PER_CALL_EUR"]])""")
 # → t5.2, saved with its script and inputs ["t1.2", "t5.1"]
 ```
 
-Both inputs are rolling and share the same scope, so `t5.2` refreshes too. This turn is where the old design failed silently: a rebuild over `t2.1` would have drawn a plausible, wrong ratio, with every component reporting success. Exactly the transport-versus-semantic gap from [Capstone 1](capstone-1-nine-silent-failures.md).
+Both inputs are rolling and share the same scope, so `t5.2` refreshes too. The old design failed silently on this turn. A rebuild over `t2.1` would have drawn a plausible ratio that was wrong because its calls counted every brand, and every component would have reported success.
 
-**Refresh — two sources, two SQLs.** In December the user clicks refresh on `c6`, in chat or on a pinned dashboard card. The request carries only the chart id; no SQL travels from the browser.
+**Refresh, two sources and two SQLs.** In December the user clicks refresh on `c6`, in chat or on a pinned dashboard card. The request carries only the chart id; no SQL travels from the browser.
 
 ```text
 POST /charts/c6/refresh   {chat_id: "chat-42"}
@@ -354,7 +395,7 @@ def refresh_chart(chat_id, chart_id, user):
 
 Four rules sit inside that function:
 
-- **All or nothing.** A chart is refreshable only if every table under it is rolling. One static table (like the panel's share of voice) makes the whole chart static.
+- **All or nothing.** A chart is refreshable only if every table under it is rolling. One static table (like the provider's share of voice) makes the whole chart static.
 - **Each SQL is rewritten on its own.** `BETWEEN '2026-06' AND '2026-11'` becomes `BETWEEN '2026-07' AND '2026-12'` in both.
 - **Line up the months.** If one source has data only to November, both tables are cut to November so the chart has no gap.
 - **The LLM runs only when columns change.** Same columns means the same chart code bound to new rows: `c6 v2`, zero model calls. Old table versions are kept, so `c6 v1` still shows what the user saw.
@@ -378,14 +419,14 @@ Three different models were asked to break the first version of this design, aga
 | A `run_python` output couldn't be an input to another `run_python`. | Computed tables are inputs. Refresh re-runs the chain in order. |
 | `run_python` recorded inputs as per-source lineage tokens, not the exact refs it read. | `inputs=["t1.3", "t2.1"]` by ref, stored with the script. |
 | Large source results were cut off at a 1.5 MB checkpoint budget. | Rows go straight to the folder, all partitions. |
-| The third-party panel returned a chart but no rows. | Rows are taken from its chart series and stored as a static table. |
+| The third-party provider returned a chart but no rows. | Rows are taken from its chart series and stored as a static table. |
 | Listing every table and chart in the prompt grows to about 18.7k tokens at 50 turns (computed, not measured). | The prompt lists the last 3 data turns plus charts on screen; `search_tables` reaches the rest. |
 | Refresh couldn't run a script: no sandbox in the refresh service, and the request model rejected a table with no SQL. | The refresh service gets a sandbox session and takes a chart id. It resolves recipes from the manifest. |
 | Refreshability was judged by the *current* question: the same SQL was rolling for "last 3 months" but static for "combine turns 1 and 2". | The refresh rule is decided once, when the table is fetched, and stored with it. |
 | Cards were keyed by position, and each generation made a new id, so an edit couldn't update the shown or pinned card. | A stable chart id with versions. An edit emits a new version under the same id. |
 | Pinned-card refresh lived in the backend with SQL and no chart code. | Pins store chart id and version; existing pins are migrated once. Ships in the same wave, no flag. |
 
-Two items were **not** counted as proven: chat-folder deletion (it lives in another repo and was checked only by grep), and the latency budget (estimated, not run). Both stay open. Saying which findings you didn't verify is part of the review.
+Two items were **not** counted as proven: chat-folder deletion (it lives in another repo and was checked only by grep), and the latency budget (estimated, not run). Both stay open.
 
 ## What the redesign keeps, changes and adds
 
@@ -410,6 +451,8 @@ The old pipeline had 32 written invariants. A redesign that silently drops one r
 
 Tests move with the code. Tests that pinned the planner, the per-type shapes and selector casing are deleted with that code. Each kept invariant gets a **behaviour** test on `make_charts`, `save_chart` or `refresh_chart`.
 
+**Principle · Redesign From First Principles.** Each rule in the old pipeline was a patch on the design before it, and adding a combo chart or colour edits would have meant one more patch. The redesign started again from the requirements (any chart, any table from any turn, refresh, edits) and then checked every old invariant against the new design. That mapping is what keeps a redesign from quietly bringing back a bug the old rules had fixed.
+
 ## Still open
 
 - **Sandbox spike.** Can the managed code sandbox read and write parquet by reference? Today it takes text only.
@@ -418,8 +461,6 @@ Tests move with the code. Tests that pinned the planner, the per-type shapes and
 - **Chat deletion.** Confirm the delete route removes the folder prefix.
 - **Refresh wording.** Numbers in a chart's text update with the rows, but a word like "rose" can turn false. Proposal: re-run the insight check on refresh, and call the chart agent for text only when it fails.
 - **Where `preview_chart` runs.** A sidecar headless browser, or inside the sandbox.
-
-Writing these down is the difference between a design and a wish. Each has an owner and a way to settle it.
 
 ## Review checklist
 
@@ -442,9 +483,9 @@ Writing these down is the difference between a design and a wish. Each has an ow
     - Why an adversarial review only counts findings that were re-run
 
 ??? question "Try this"
-    **A pinned dashboard card shows chart `c8`, which uses `t4.1` (rolling SQL on `SALES_DB`) and `t2.2` (the panel's static share-of-voice table). The user clicks refresh. What happens, and what should the card say?**
+    **A pinned dashboard card shows chart `c8`, which uses `t4.1` (rolling SQL on `SALES_DB`) and `t2.2` (the provider's static share-of-voice table). The user clicks refresh. What happens, and what should the card say?**
 
     ??? success "Answer"
-        Refresh is all or nothing: `t2.2` is static, so `c8` is not refreshable, and `refresh_chart` returns `Static(c8)` without running any SQL. Refreshing only `t4.1` would draw a chart that mixes December rows with a share-of-voice snapshot from an earlier month, and the user couldn't tell. The card should say it can't refresh because one of its inputs is a fixed snapshot, and show that table's age. If the user wants fresh numbers, the main agent can fetch new panel data on a new turn and the chart agent can make a new version of `c8` over it.
+        Refresh is all or nothing: `t2.2` is static, so `c8` is not refreshable, and `refresh_chart` returns `Static(c8)` without running any SQL. Refreshing only `t4.1` would draw a chart that mixes December rows with a share-of-voice snapshot from an earlier month, and the user couldn't tell. The card should say it can't refresh because one of its inputs is a fixed snapshot, and show that table's age. If the user wants fresh numbers, the main agent can fetch new provider data on a new turn and the chart agent can make a new version of `c8` over it.
 
-*Next: [Case study 4 · The chart agent, as built](case-study-4-chart-agent-as-built.md) — the same design after it merged: which model runs where, what is stored twice on purpose, and refresh scenario by scenario.*
+*Next: [Case study 4 · The chart agent, as built](case-study-4-chart-agent-as-built.md), the same design after it merged: which model runs where, what is stored twice on purpose, and refresh scenario by scenario.*
