@@ -8,7 +8,7 @@ summary: "The browser closes the stream the moment it sees the end event, and th
 
 An agent finishes a run. Your code streams a final `end` event to the browser, then saves the turn to the database. It works every time you test it, because you sit and watch the stream finish.
 
-In production, the browser is not so patient. The moment it receives the `end` event, it closes the connection. That disconnect cancels your server code *before the save runs*. The user got their answer, the request returned `200 OK`, and the turn was never written to history. Nothing threw. Nothing logged. This is a [silent failure](glossary.md#transport-success-vs-semantic-success).
+In production, the browser is not so patient. The moment it receives the `end` event, it closes the connection. That disconnect cancels your server code *before the save runs*. The user got their answer, the request returned `200 OK`, and the turn was never written to history. Nothing threw. Nothing logged.
 
 The browser did nothing wrong. Closing the stream on `end` is what a client should do. The mistake was letting the connection that shows progress decide whether the work finished. **Required work must outlive the HTTP connection showing its progress.**
 
