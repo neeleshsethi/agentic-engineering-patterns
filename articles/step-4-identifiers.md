@@ -4,6 +4,8 @@ summary: "Name the run, plan, pause, attempt, event, lock tenure and fact. Each 
 
 # Step 4 · Identifiers that hold a run together
 
+> **Read first if new to you:** [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph · [Primer 9](primer-9-queues-workers-and-retries.md) queues and retries.
+
 > **Design question:** [What are the nouns and states?](ch2-designing-a-deep-agent.md#nouns-and-states) · **Principles:** Model the Domain, Make Operations Idempotent
 
 A worker crashed partway through a run, and its replacement resumed from the last [checkpoint](glossary.md#checkpoint). Some progress lines appeared twice in the user's activity feed. The reader dropped repeats by the line's sequence number, `seq`, and the replacement worker gave the replayed lines new sequence numbers ([Step 7a](step-7a-event-feed-and-idempotency.md) tells it in full).

@@ -4,6 +4,8 @@ summary: "A follow-up that never touched the plan came back carrying last topic'
 
 # Step 3 · Planning and human approval
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph · [Primer 6](primer-6-http-browsers-and-streaming.md) HTTP and streaming · [Primer 7](primer-7-processes-replicas-and-races.md) replicas and races · [Primer 8](primer-8-storing-data.md) storing data.
+
 > **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Never Block on the Human, Make Operations Idempotent, Model the Domain
 
 A user asked a follow-up question. The agent answered it directly, without drafting a new plan, which was correct. Later the conversation showed the previous topic's plan as the current plan.

@@ -4,6 +4,8 @@ summary: "Give the agent memory that survives one request, and learn why every s
 
 # Step 1 · State and checkpoints
 
+> **Read first if new to you:** [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph.
+
 > **Design question:** [What are the nouns and states?](ch2-designing-a-deep-agent.md#nouns-and-states) · **Principles:** Foundational Thinking, Model the Domain, Encode Lessons in Structure
 
 A user asks, "What were sales in France?" The previous question in the same conversation was about Germany. If the code that starts the new turn writes only the new message into the agent's saved state, a node that reads the question from a separate key still sees "Germany". The agent returns a confident, well-formatted report about Germany, the request returns `200 OK`, and no log line looks wrong.

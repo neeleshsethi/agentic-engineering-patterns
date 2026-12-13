@@ -4,6 +4,8 @@ summary: "The whole approve-to-worker run, end to end, before any piece is built
 
 # Chapter 3 · End-to-end architecture and orchestrator flow
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph · [Primer 6](primer-6-http-browsers-and-streaming.md) HTTP and streaming · [Primer 7](primer-7-processes-replicas-and-races.md) replicas and races · [Primer 8](primer-8-storing-data.md) storing data · [Primer 9](primer-9-queues-workers-and-retries.md) queues and retries.
+
 Before building state, prompts, queues, or locks one at a time, hold the whole run in your head.
 
 This chapter is a map, not a lesson, and it moves fast. Hold onto three things: the four durable records and their jobs, the order in which approval writes them, and why the worker resumes from the checkpoint with no input. Everything else here, such as pending writes, SQS, DynamoDB and the event curator, is fine to skim now. Steps 1 to 7 build each piece, and the [terms list](ch1-problem-and-plan.md#terms-youll-meet) at the end of Chapter 1 gives a sentence on each word.

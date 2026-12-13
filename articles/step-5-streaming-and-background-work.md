@@ -4,6 +4,8 @@ summary: "The frontend closes the stream the moment it sees the end event, and t
 
 # Step 5 · Streaming and background work
 
+> **Read first if new to you:** [Primer 5](primer-5-async-python.md) async Python · [Primer 6](primer-6-http-browsers-and-streaming.md) HTTP and streaming.
+
 > **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Fix Root Causes, Test Behavior, Not Implementation
 
 A run finishes. The server streams a final `end` event to the browser, then saves the turn to the database. Our frontend calls `EventSource.close()` the moment it receives `end`, which is the right thing for a client to do. That disconnect cancelled the server code that was about to save. The user saw the whole answer, the request returned `200 OK`, and the turn was missing from history.
