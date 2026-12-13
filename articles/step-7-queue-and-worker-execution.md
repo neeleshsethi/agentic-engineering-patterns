@@ -8,7 +8,7 @@ summary: "Our worker's first job ran fine and its second died with \"Event loop 
 
 Our worker ran its first job perfectly. The second job died on its first model call with `Event loop is closed`.
 
-Each job called `asyncio.run()`, which creates a fresh event loop and closes it when the job ends. The HTTP client was cached so jobs could reuse its connections, but an async client belongs to the event loop that created it. On the second job, the cached client still pointed at the first job's loop, which was already closed.
+Each job called `asyncio.run()`, which creates a fresh event loop and closes it when the job ends. The HTTP client was cached so jobs could reuse its connections, but an async client's connections belong to the event loop they were first used on. On the second job, the cached client still pointed at the first job's loop, which was already closed.
 
 The same caching had worked in the API. A web server runs one loop for its whole life, so a cached client always matched the loop it ran on. The worker broke that by giving each job its own loop. Once approved work moves out of the API and onto a worker, **the worker process is the long-lived thing, and anything it caches has to live exactly as long as the process does.** This page builds that worker.
 
@@ -49,6 +49,8 @@ def shutdown():
     runner.run(close_clients())
     runner.close()
 ```
+
+This fits a worker that handles one message at a time from one thread. `asyncio.Runner` is not thread-safe, so a worker that takes several messages in parallel needs one async main program instead.
 
 The fix did not stop at the runner. The cached clients now remember, by weak reference, the loop that created them. If a job ever runs on a different loop, they raise a named error that says a per-job loop is back, instead of the vague `Event loop is closed` on some later call.
 
@@ -116,7 +118,7 @@ runner.run(run_job(message))    # after: one loop for the process
 
 The worker writes two kinds of record:
 
-- **Checkpoints** are the graph's state, written by the framework's saver after every step. They exist for resume, and they are the source of truth.
+- **Checkpoints** are the graph's state, written by the framework's saver after every super-step. They exist for resume, and they are the source of truth.
 - **Events** are human-readable feed lines written by your own code for the user's progress view.
 
 ```text
@@ -125,7 +127,7 @@ worker executes graph
   └── emitter       -> events table         (feed lines, for the UI)
 ```
 
-The emitter catches and logs its own errors. A failed feed write then makes the feed go quiet while the run keeps executing. Narration is allowed to fail; the checkpoint is not.
+The emitter catches and logs its own errors. A failed feed write then makes the feed go quiet while the run keeps executing. A failed checkpoint write has no such catch, and it fails the run.
 
 ## One worker per thread, from the queue
 
@@ -164,7 +166,7 @@ The approval is not a normal state field. It is staged in LangGraph's pending-wr
 
 ## The run-state record
 
-One row per run, keyed by `run_id`. A redelivery updates the same row. Every part of the system can read it:
+One row per thread, keyed `run#{thread_id}` in the events table, holding the current run's `run_id`. A redelivery updates the same row, and so does the thread's next run. Every part of the system can read it:
 
 | Field | Meaning |
 | --- | --- |
@@ -180,7 +182,24 @@ The stream reader checks `status` on every poll and closes the stream on `comple
 
 ## The pickup sequence
 
-When a worker receives a message, a fixed sequence runs before the graph does:
+You can derive what a worker must do on receiving a message by starting from the obvious version and asking, at each line, what breaks if the worker dies there or if a second worker holds the same message.
+
+```text
+receive message
+run the graph
+delete message
+```
+
+Go down it one question at a time:
+
+1. **How many times has this run been tried? (stamp)** The queue knows, through `ApproximateReceiveCount`, but it tells only whoever receives the message. The API and the user never do. So the worker copies the count onto the run-state record, where the stream reader and a person can see it.
+2. **Could a second worker be running this thread right now? (lock)** Yes. If the first worker is slow and the visibility timeout lapses, the queue hands the same message to another worker ([Bridge · DynamoDB conditional writes and SQS](bridge-dynamodb-and-sqs.md#five-sqs-fifo-behaviors)). So the worker takes the run lock before touching the graph, and a worker that cannot get it stops.
+3. **Where do this worker's feed lines go? (seed)** A previous attempt may already have written lines 1 to 40. If this worker starts counting at 1, its lines collide with the old ones. So it reads the highest `seq` written for the thread and counts on from there.
+4. **What keeps the message and the lock from expiring during a forty-minute run? (wrap, renew)** Both have deadlines shorter than the run. Something has to push them forward, but only while the run is making progress. So the worker wraps the checkpoint saver so that every checkpoint write renews the lock and extends the message's visibility (the next section), and it renews once more right before the run starts.
+5. **What input does the graph get? (run)** None. The approval is already staged in the checkpoint, so the worker passes `None`, and the paused node re-runs from the top with `interrupt()` returning the staged value.
+6. **When is the message deleted? (after the run)** Last, after the final run-state write. Deleting earlier means a crash in between loses the run. Deleting last means a crash in between replays a finished run, and [Chapter 3](ch3-architecture-and-flow.md#the-four-durable-records) shows why that replay is harmless.
+
+The words in brackets name the steps of the fixed sequence that runs before the graph does:
 
 ```text
 1. stamp   copy the queue's receive count onto the run-state record
@@ -191,9 +210,9 @@ When a worker receives a message, a fixed sequence runs before the graph does:
 6. run     call agent.astream_events(None, config)
 ```
 
-Step 1 matters because the queue shows the receive count only to whoever holds the message right now. Copying it into durable state lets the API, or a person, see later how many attempts a run took.
+After the run come the last three: write `completed` or `failed`, release the lock, and delete the message.
 
-Step 6 passes `None` on purpose. The worker has no new input to give the graph, and the approval does not come from the queue. It is already staged in the checkpoint, so the worker reloads the checkpoint, LangGraph delivers the pending resume value to `interrupt()`, and execution continues.
+The order has one cost. The stamp comes before the lock, so a duplicate worker that then fails to take the lock has already written its receive count and its `running` or `retrying` status onto the row the live run uses.
 
 ## Heartbeat on progress, not on a clock
 
@@ -220,9 +239,9 @@ class LeaseExtendingSaver(BaseCheckpointSaver):
     # aput_writes, aget_tuple, alist delegate to self._inner unchanged
 ```
 
-The worker runs the graph with `astream_events`, which uses the saver's async methods, so the heartbeat belongs in `aput`, not `put`. A failed lock renewal means the run was replaced and must stop, as [Step 6](step-6-distributed-locks.md#the-lease-must-be-short-the-work-is-long) explains. Only a transient error is safe to skip until the next checkpoint.
+The worker runs the graph with `astream_events`, which uses the saver's async methods, so the heartbeat belongs in `aput`, not `put`. It also depends on LangGraph's `durability` setting. With `"exit"`, the saver writes only when the run ends, so the heartbeat never fires mid-run. It needs `"sync"` or `"async"`. A failed lock renewal means the run was replaced and must stop, as [Step 6](step-6-distributed-locks.md#the-lease-must-be-short-the-work-is-long) explains. Only a transient error is safe to skip until the next checkpoint.
 
-Size the visibility timeout from the longest gap between checkpoints. LangGraph checkpoints once per super-step, and one super-step can contain several model calls, their retries (two 300-second timeouts in the retry story below), or a subagent that runs for minutes. SQS caps a visibility timeout at 12 hours, so a step that could run longer needs to be split. Do not add a heartbeat in the middle of a step; it would keep a stuck worker alive.
+Size the visibility timeout from the longest gap between checkpoints. LangGraph checkpoints once per super-step, and one super-step can contain several model calls, their retries (two 300-second timeouts in the retry story below), or a subagent that runs for minutes. SQS limits how long one received message can stay hidden to 12 hours from when it was received, and extending the timeout does not reset that. A run that could take longer than 12 hours needs to be split across messages. Do not add a heartbeat in the middle of a step; it would keep a stuck worker alive.
 
 ## Crash recovery re-runs one super-step
 
@@ -230,19 +249,31 @@ When a worker dies mid-run, the heartbeat stops, the visibility timeout lapses, 
 
 Nodes that finished in the interrupted super-step keep their pending writes and do not run again. Nodes that had not finished run again from the top, with every model and tool call inside them. The feed lines they emit again get new `seq` values but the same idempotency keys, so the reader shows each one once. [Step 7a](step-7a-event-feed-and-idempotency.md) builds the feed and its keys.
 
-**Principle · Make Operations Idempotent.** Ask "what if this runs twice?" and "what if the last run crashed at every possible point?" The pickup sequence answers both. A redelivered message reloads the same checkpoint, re-runs only the unfinished part of one super-step, and its repeated feed lines collapse on their idempotency keys.
+**Principle · Make Operations Idempotent.** Ask "what if this runs twice?" and "what if the last run crashed at every possible point?" The pickup sequence answers both. A redelivered message reloads the same checkpoint, re-runs only the unfinished part of one super-step, and its repeated feed lines collapse on their idempotency keys. What it does not make safe is the work inside a re-run node. A model call made twice costs twice, and a tool that changes something outside the system changes it twice unless the tool itself carries an idempotency key.
+
+### How Pi Durable handles the same crash
+
+[Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable), an experimental durable agent harness that this agent does not use (its README warns the API changes without notice), makes the last point a per-tool decision. Its README says each tool call's "intent is committed before `execute()` runs. If the process dies mid-call, the tool reruns on reopen only when it is declared `replay: "safe"`; otherwise the model gets an `interrupted` error result with the output committed so far."
+
+| Question | This worker, on LangGraph | Pi Durable |
+| --- | --- | --- |
+| What re-runs after a crash? | Every node that had not finished in the super-step, with all its calls | Only tools declared replay-safe. Any other cut-off call becomes an error result the model can read and work around |
+| What does the cap count? | Queue deliveries of the whole run, three before the dead-letter queue, however far each one got | Restarts per task, "until the count reaches `settings.restartLimit` (default 5...)", and "a new state the task commits starts the count over". A capped tool call ends as an error result rather than ending the run. Model requests are counted separately, as retries |
+| Is a deploy a crash? | Yes. A killed worker uses up a delivery | A graceful close is not: "A close is not a crash: a request it stopped is sent again". A killed process is |
+
+The difference that matters is where the answer to "is this safe to run twice?" lives. Here it lives in each tool's own code, invisible to the worker. In Pi Durable it is declared on the tool, and an undeclared tool is never re-run blindly. The declaration is still the tool author's promise. The README adds that "a replay-safe tool with external effects still needs its own idempotency". If you build on LangGraph, you can get part of that by having a tool with outside effects write its own intent record before acting and check it on entry.
 
 ## Retry only what never started
 
 A redelivered message retries the whole run. Inside the run, each model or tool call has its own retries, and those need a rule too.
 
-Ours classified `ReadTimeout` as retryable. A call that had already spent its full 300-second timeout was sent again for another 300 seconds, and two exhausted attempts burned 600 seconds on work that had no reason to finish faster.
+Ours classified httpx's `ReadTimeout` as retryable, with a 300-second read timeout. A model call that waited 300 seconds without receiving data was sent again and waited another 300, and the two attempts burned 600 seconds on work that had no reason to go faster the second time.
 
-A `ReadTimeout` means the server accepted the request and ran out of time processing it. Retrying it sends a duplicate, with no guarantee the first copy did nothing. The fix was to retry only failures that happen before the request is sent (`ConnectError`, `ConnectTimeout`) and responses that say the server refused the work (`429`, `503`), with jittered exponential backoff. A `502` is weaker evidence: a gateway failed to get an answer from the server behind it, which may or may not have run the request. Retry it only for calls that change nothing, like a model call. Give the whole call a total time budget too, so retries cannot stack past the visibility timeout.
+A `ReadTimeout` means the request was sent and the server stopped sending data back for longer than the timeout. The server may still be working on it, or may have finished. For a model call, a second attempt asks the same slow question again and mostly doubles the wait. For a call that changes something, it can also run the change twice. The fix was to retry only failures that happen before the request is sent (`ConnectError`, `ConnectTimeout`) and responses that say the server refused the work (`429`, `503`), with jittered exponential backoff. By the same rule httpx's `PoolTimeout`, raised when no connection in the client's own pool frees up in time, is safe to retry, because nothing was sent. A `502` is weaker evidence: a gateway failed to get an answer from the server behind it, which may or may not have run the request. Retry it only for calls that change nothing, like a model call. Give the whole call a total time budget too, so retries cannot stack past the visibility timeout.
 
 ## A message that keeps failing
 
-A message that kills every worker must not retry forever. Cap the delivery count. On the final permitted attempt, the worker wraps execution and, on failure, sets the run to `failed` with a reason the user can read. If that attempt dies too hard to write anything, the queue moves the message to a dead-letter queue, a depth alarm on it pages an operator, and the run's status stays where it was until someone acts.
+A message that kills every worker must not retry forever. Cap the delivery count. On the final permitted attempt, the worker wraps execution and, on failure, sets the run to `failed` with a reason the user can read. If that attempt dies too hard to write anything, the queue moves the message to a dead-letter queue, a depth alarm on it pages an operator, and the run's status stays where it was until someone acts. Until then the stream reader keeps waiting too, because no terminal status was written. That is the one case the status-based stop does not cover.
 
 Deploys count against the cap. A deploy that kills a worker uses up one delivery, so a healthy long run that sits through three deploys can end up in the dead-letter queue. Drain workers before a deploy, or set the cap with deploys in mind.
 
@@ -264,7 +295,8 @@ Deploys count against the cap. A deploy that kills a worker uses up one delivery
     - Why approved work is persisted before it is enqueued, and what that order does not guarantee
     - Why the heartbeat rides on checkpoint writes and must stop the run when the lock is lost
     - Why a crash re-runs the unfinished part of one super-step, not one call
-    - Why a `ReadTimeout` is not safe to retry
+    - Why retrying a `ReadTimeout` wasted time, and why a `PoolTimeout` is safe to retry
+    - How each step of the pickup sequence answers one "what if the worker dies here?" question
 
 ??? question "Try this"
     **A teammate fixes the `Event loop is closed` error by creating a new HTTP client inside every job. It works. What did it cost, and what would you do instead?**
