@@ -188,19 +188,19 @@ The model writes plan content only in DRAFT. The move to LOCKED happens in code,
 
 ## Where are the boundaries, and who may write what? { #boundaries }
 
-**The first answer.** Put everything in the system prompt. The user's defaults go there ("default country: Australia"), and so do the rules ("Do not use the spawn_subagent tool." "Only retrieve after the plan is approved."). It is the one place every model call already reads, and it takes no code. In a one-question demo it works, because nothing contradicts the default.
+**The first answer.** Give the model everything as plain text in its prompt. The user's defaults go in ("default country: Australia"), and so do the rules ("Do not use the spawn_subagent tool." "Only retrieve after the plan is approved."). The system prompt is the obvious home, because every model call already reads it and it takes no code. In a one-question demo it works, because nothing contradicts the default.
 
 **What it broke.** Two things broke, and neither raised an error.
 
-- **The default beat the user.** The user wrote "Actually, give me sales for France". The context the model read said "default country: Australia", and the model went with the default. Nothing had told it which one wins.
+- **The default beat the user.** The user wrote "Actually, give me sales for France". The block of context above that message said "default country: Australia", and the model went with the default. Where the default sat was not the problem. Nothing had told the model which one wins.
 - **A visible tool got called.** The framework's built-in sub-agent tool stayed in the model's tool list, and the model sometimes called it. A sub-agent runs its retrievals outside the approval gate. A prompt sentence asking the model not to would only compete with the tool it can see.
 
 There was a quieter risk too. Some text in the context block came from conversation summaries. If a summary ever contained the block's closing tag, `[/User context]`, everything after it would read as the user's own instruction.
 
-**The decision.** Split every rule with one test: can code enforce it deterministically? If it can, code enforces it and the prompt spends no tokens on it. Which tools the model can see, the approval gate, plan status, owner checks and concurrency all go to code. The prompt keeps what needs judgment: reasoning order, grounding, and the rule that an entity the user names in the current message beats any default. Defaults stop being instructions and become labeled data, injected just before each model call, escaped, and never stored in the checkpoint. The system prompt was the wrong home for them for one more reason. It is the same for every request, so the provider can cache it, and per-user text inside it would make every prompt different. Four places were compared:
+**The decision.** Split every rule with one test: can code enforce it deterministically? If it can, code enforces it and the prompt spends no tokens on it. Which tools the model can see, the approval gate, plan status, owner checks and concurrency all go to code. The prompt keeps what needs judgment: reasoning order, grounding, and the rule that an entity the user names in the current message beats any default. Defaults stop being instructions and become labeled data, injected just before each model call, escaped, and never stored in the checkpoint. The system prompt was the wrong home for them. It is the same for every request, so the provider can cache it, and per-user text inside it would make the prompt differ for every user. Four places were compared:
 
 ```text
-system prompt               rejected: breaks the prompt cache, and the default reads as an order
+system prompt               rejected: per-user text lands in the cached prefix
 checkpointed message        rejected: the block piles up in history across turns
 tool call                   rejected: an extra round trip, and the model can skip it
 middleware before the call  chosen:   injected after the checkpoint is read, never stored
