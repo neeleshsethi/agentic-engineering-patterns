@@ -4,6 +4,8 @@ summary: "Who this series is for, the mistakes it teaches from, the agent we bui
 
 # Chapter 1 · Problem, design, and implementation plan
 
+> **Read first if new to you:** Primers 3 to 9 in [Before you start](before-you-start.md).
+
 This series is for engineers designing an agent that real users will depend on. It teaches from the architecture mistakes we made building one.
 
 Most of those mistakes were not exotic. Each was a design decision we did not know we were making, so we made it by default:

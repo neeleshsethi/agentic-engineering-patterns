@@ -4,6 +4,8 @@ summary: "You are asked to design a deep agent. The questions to ask, in order, 
 
 # Chapter 2 · Designing a deep agent
 
+> **Read first if new to you:** Primers 3 to 9 in [Before you start](before-you-start.md).
+
 You have been asked to build an agent for a retail business. Commercial leaders will ask it multi-step sales questions, such as "compare BRAND_A sales in Germany and France, and tell me which channel drove the gap." It answers from four data sources, SOURCE_A through SOURCE_D, licensed per market. One requirement is fixed from the start. A human approves the research plan before anything expensive runs, because the plan spends real money on queries.
 
 [Chapter 1](ch1-problem-and-plan.md) set out the problem and the mistakes this series is built on. This chapter is the thinking you do before you draw a single box.

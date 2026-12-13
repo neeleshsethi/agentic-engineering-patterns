@@ -4,6 +4,8 @@ summary: "Add the user's defaults and earlier results to each model call, attach
 
 # Step 2 · Context injection
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph.
+
 > **Design question:** [Where are the boundaries?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Boundary Discipline
 
 Our agent attaches a block of user context to the user's latest message before every model call: the account's defaults, what earlier turns found. The code that picked "the user's latest message" walked back through the message list and took the newest `HumanMessage`. It passed every test.

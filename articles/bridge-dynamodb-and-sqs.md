@@ -4,6 +4,8 @@ summary: "The two AWS primitives the next steps lean on: conditional writes and 
 
 # Bridge · DynamoDB conditional writes and SQS
 
+> **Read first if new to you:** [Primer 7](primer-7-processes-replicas-and-races.md) replicas and races · [Primer 8](primer-8-storing-data.md) storing data · [Primer 9](primer-9-queues-workers-and-retries.md) queues and retries.
+
 Steps 6 and 7 are built from two AWS services. DynamoDB stores the run's state, and SQS hands approved work to a background worker. Both steps assume you already know how these services behave when two writers collide or when a worker dies. This page teaches that behavior. The lock, the fence and the worker ritual come later.
 
 The running example is the same retail analytics agent. A user asked for BRAND_A sales by market, approved a plan that queries SOURCE_A and SOURCE_B, and the run is now executing on thread `abc`.
