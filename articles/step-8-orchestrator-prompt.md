@@ -1,442 +1,303 @@
 ---
-summary: "Decide what the prompt shapes and what code must enforce."
+summary: "Decide which rules code enforces and which the prompt holds, check the signal any code gate reads, and word the prompt rules by how the model broke them."
 ---
 
 # Step 8 · Orchestrator prompt
 
-> **Design question:** [Where are the boundaries?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Encode Lessons in Structure, Boundary Discipline
+> **Design question:** [Where are the boundaries?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Attack the Premise, Encode Lessons in Structure
 
-Once an agent's control flow lives in code (a gate, a state machine, a set of endpoints), the prompt has a narrower job.
+In this agent, a plan the human approved for Germany could produce a report about Australia, the default country in the user's profile. Nothing raised an error. The obvious fix was a few lines of code that stopped injecting the defaults once the plan was locked. That fix read a field that outlives the turn, and it would have stripped the defaults from every follow-up question on the same thread.
 
-> The prompt shapes judgment. The code enforces boundaries.
+Most rules in this agent moved out of the prompt and into code. Before you move one, ask two questions. Can code enforce it? And what would that code read to decide? A code gate that reads the wrong signal is worse than a prompt rule, because it fails the same way on every run.
 
-The prompt decides what the model should *think about*: how to break a question into steps, how to interpret feedback, what counts as evidence. The code decides what the model is *allowed to do*: which tools exist, when execution may start, who may approve. Every time you find yourself writing a prompt sentence that tries to guarantee a boundary, you have found something that belongs in code instead.
+The running example is a research orchestrator over retail sales data. Identifiers are generic: `BRAND_A`, `SOURCE_A` to `SOURCE_D`, and `query_source` for retrieval.
 
-The running example is a retail commercial-analytics orchestrator. Identifiers are generic (`BRAND_A`, `SOURCE_A..D`, `query_source`), but the domain matters here: when data is licensed per market and the numbers feed real decisions, some of these rules are contractual, not style, and that changes where they have to live.
+> Terms used below ([gate](glossary.md#gate), [middleware](glossary.md#middleware), [ToolMessage](glossary.md#toolmessage), [grounding](glossary.md#grounding), [entity resolution](glossary.md#entity-resolution)) are in the [Glossary](glossary.md). This page builds on [Step 3 · Planning and human approval](step-3-planning-and-human-approval.md).
 
-> Terms used below ([gate](glossary.md#gate), [middleware](glossary.md#middleware), [ToolMessage](glossary.md#toolmessage), [grounding](glossary.md#grounding), [entity resolution](glossary.md#entity-resolution)) are in the [Glossary](glossary.md). This article builds on [Step 3 · Planning and human approval](step-3-planning-and-human-approval.md).
+## Where each rule lives
 
-## The Test: Prompt Or Structure?
+| Rule | Where it lives |
+|---|---|
+| The model may not call the sub-agent tool | Middleware removes the tool from each request. |
+| Plan status and the refine count | Fields only the gate writes, with `model_copy`. |
+| `plan_id` and owner checks, one resume at a time | Endpoint checks and a DynamoDB claim ([Step 3](step-3-planning-and-human-approval.md)). |
+| No retrieval before the plan is approved | Prompt, and the gate's reply after a refine. No code blocks it. |
+| Resolve the entities before choosing a source | Prompt. |
+| An entity named in the question beats a default | Prompt. |
+| Approved entities beat defaults during execution | Prompt. The code fix read the wrong signal. |
+| Every number in the report comes from a tool result | Prompt, with checks afterwards. |
 
-For any rule the agent must follow, ask one question: **can code enforce it deterministically?**
+The fourth row is the one to remember. It is covered at the end of the next section.
 
-- If yes, put it in code and spend zero prompt tokens on it. Prompt instructions compete with the model's other instincts and occasionally lose. Structure does not.
-- If no, because enforcement would require reading the model's mind, the prompt is the only surface available, and the sentence has to be exact.
+## What code enforces, and what it does not
 
-```text
-                    ┌─────────────────────────────────────┐
-                    │  Can code enforce this deterministically?  │
-                    └──────────────┬──────────────────────┘
-                                   │
-               ┌───────────────────┴────────────────────┐
-               │ YES                                     │ NO
-               ▼                                         ▼
-  ┌─────────────────────────┐             ┌─────────────────────────┐
-  │       USE CODE          │             │      USE THE PROMPT      │
-  │                         │             │                         │
-  │  Tool allow-list        │             │  Phase machine          │
-  │  Gate (interrupt())     │             │  Evaluation order       │
-  │  Plan status machine    │             │  Priority stack         │
-  │  Concurrency claim      │             │  Grounding invariant    │
-  │  Owner validation       │             │  What counts as done    │
-  └─────────────────────────┘             └─────────────────────────┘
-  Code never lies. It either                Prompt shapes judgment.
-  runs or it doesn't.                       It can be overridden.
-```
-
-The rest of this article is that test applied to a real orchestrator, in both directions.
-
-## What The Code Enforces (Not The Prompt)
-
-Start with the boundaries, because they are the easy calls. None of these appear in the prompt at all.
-
-**Tool availability.** The agent framework injects several built-in tools by default, including one that spawns sub-agents. A sub-agent would run its retrievals *outside* the approval gate, which is what the gate exists to prevent.
-
-```text
-❌ WRONG — using the prompt to forbid a tool:
-
-  System prompt: "Do not use the spawn_subagent tool."
-
-  Model sees tools: [write_todos, submit_plan, query_source, spawn_subagent, ...]
-                                                              ↑
-                                                    tool is visible
-                                                    model sometimes calls it anyway
-                                                    (prompts compete with instincts)
-```
-
-```text
-✅ RIGHT — removing the tool before the model sees it:
-
-  Middleware filters request:
-    IN:  [write_todos, submit_plan, query_source, spawn_subagent, read_filesystem, ...]
-    OUT: [write_todos, submit_plan, query_source]
-                                                  ↑
-                                        spawn_subagent is gone
-                                        model cannot call what it cannot see
-                                        this is a guarantee, not a request
-```
+The agent framework, Deep Agents, adds several tools by default. One of them, `task`, starts a sub-agent, and a sub-agent runs its retrievals outside the approval gate. Writing "Do not use `task`" in the prompt is fragile, because models occasionally use a tool they can see even when told not to. Middleware removes the tool from each model request instead:
 
 ```python
 class AllowedToolsMiddleware(AgentMiddleware):
+    def __init__(self, *, allowed: frozenset[str]) -> None:
+        self._allowed = allowed
+
     def _filter(self, request):
         tools = [t for t in request.tools if t.name in self._allowed]
-        return request.override(tools=tools)   # the model never sees the rest
+        return request.override(tools=tools)   # the model is never offered the rest
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._filter(request))
 ```
 
-The production orchestrator allowed exactly seven tools, and the rest were invisible:
+Seven tools stayed visible. The two retrieval tools are shown here as one, `query_source`.
 
 ```text
-write_todos      ← planning only (before approval)
-submit_plan      ← the gate tool
-query_cortex     ← retrieval (plan-gated, only after approval)
-query_market_data  ← retrieval (plan-gated, only after approval)
-run_analysis     ← synthesis over already-held data
-rebuild_artifacts← re-render charts from existing evidence
-read_file        ← playbooks only, path-guarded by middleware
+write_todos        write the plan steps, then tick them off during execution
+submit_plan        the approval gate
+query_source       retrieval from one data source
+run_analysis       analysis over data already held
+rebuild_artifacts  redraw charts from evidence already held
+read_file          playbooks only, fenced by a guard middleware
 ```
 
-The framework can inject any number of others; the middleware makes them invisible.
+This filter controls what the model is offered, not what the graph will run. My reading of the framework is that the removed tools stay registered, so a call written by name alone could still execute. We did not add a check for that. A guard that rejects unlisted tool names where tool calls run would close it. [Step 8e](step-8e-code-components-and-organization.md) lists all seven middlewares and why their order matters.
 
-In the production deep graph, seven middlewares formed the runtime contract around those tools:
+`query_source` is in that list in every phase. No code stops the model from calling it before the human approves. The gate's `interrupt()` pauses the graph only when the model calls `submit_plan`. What holds the order is the prompt ("Never call `query_source` before the plan is approved") and, after each refine, the gate's reply, "Do not start any retrieval yet." The gate guarantees that the human sees a plan when the model submits one. It does not guarantee that the model submits before it retrieves. A tool list that depends on the plan's phase would move this rule into code. Like the gate in [the section on the Australia bug](#the-case-that-has-to-be-both), it would have to read a signal for the current turn, not the plan's status.
 
-| Order | Middleware | Job |
-|---:|---|---|
-| 1 | `UserContextMiddleware` | Inject profile, persona, and prior entity context into model calls. |
-| 2 | `DataManifestMiddleware` | Render the held-data inventory so the model can see reusable evidence. |
-| 3 | `AllowedToolsMiddleware` | Restrict the visible tools to the contract set. |
-| 4 | `PlaybookReadGuard` | Refuse `read_file` outside the approved playbook area before the backend sees it. |
-| 5 | `DeepExitPathMiddleware` | Generate the report and assembly outputs when there is unreported evidence. |
-| 6 | `SufficiencyGateMiddleware` | Check completeness and allow one bounded gap-fill round before reporting. |
-| 7 | `RetrievalBudgetMiddleware` | Meter retrieval rounds and route to exit when the budget is spent. |
+## What only the prompt can hold
 
-Registration order matters. LangChain runs `after_agent` hooks in reverse registration order, so the sufficiency gate must run before the exit path writes the report. The retrieval budget uses model-call hooks, so it can meter loop depth without perturbing that exit ordering.
+### Name the phases
 
-**Gate sequencing, status, concurrency.** Whether the plan is approved, when it locks, how many times it was refined, whether two requests raced: all of that is code (the gate's `interrupt()`, `model_copy` on the plan status, a DynamoDB claim). See [Step 3 · Planning and human approval](./step-3-planning-and-human-approval.md) for the mechanism. None of it was delegated to the prompt.
-
-| Rule | Where it lives | Why not the prompt |
-|------|----------------|--------------------|
-| "Don't call the sub-agent / unguarded filesystem tools" | Allow-list middleware + read guard | Removed from the request, or fenced before execution |
-| "Only proceed if the plan is approved" | The gate's `interrupt()` | Structural pause; the model cannot continue past it |
-| Plan status transitions, modification count | Gate-owned fields (`model_copy`) | Not in the todos, so the projection cannot produce them from model output |
-| `plan_id` / owner validation, one-resume-at-a-time | Endpoint preconditions + DynamoDB claim | Concurrency is not observable to a single model call |
-
-## What The Prompt Shapes (Not The Code)
-
-Now the other side: the judgments no code can make. These are where prompt wording is load-bearing, and where a wrong word ships a bug.
-
-### The phase machine
-
-The workflow is written as five numbered, labeled steps (PLAN, SUBMIT, REFINE, EXECUTE, FOLLOW-UP) instead of prose. The numbering gives the model a phase machine it can locate itself in: at any point in a long conversation it matches its situation ("I just received refine feedback") to a step and reads off what to do.
+The workflow is written as five numbered steps, not as prose:
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│           ORCHESTRATOR PHASE MACHINE                     │
-│                                                          │
-│  ① PLAN      User asks a question                        │
-│      │       Model breaks it into steps with write_todos  │
-│      ▼                                                   │
-│  ② SUBMIT    Model calls submit_plan                     │
-│      │       Graph pauses — human sees the plan          │
-│      ▼                                                   │
-│  ③ REFINE   Human says "add X" → feedback arrives        │
-│  (loop)      Model updates todos, calls submit_plan again │
-│      │       ↑ repeats until human approves              │
-│      ▼                                                   │
-│  ④ EXECUTE   Plan is LOCKED — entities are FINAL         │
-│              Model runs retrieval tools, writes report   │
-│      ▼                                                   │
-│  ⑤ FOLLOW-UP New question → back to ① (fresh cycle)     │
-└──────────────────────────────────────────────────────────┘
-
-⚠ Without numbered phases, the model loses track:
-   - calls query_source at ② instead of waiting for ④
-   - re-runs old plan at ③ instead of updating todos first
+1 PLAN       break the question into steps with write_todos
+2 SUBMIT     call submit_plan; the graph pauses for the human
+3 REFINE     on feedback, edit the todos, then call submit_plan again
+4 EXECUTE    the plan is locked and its entities are final; retrieve, then report
+5 FOLLOW-UP  a new question starts again at step 1
 ```
 
-Unnumbered prose loses this, because models skip phases when the phases have no names.
+Each step's wording is there because of a failure. Without "edit the todos, then call submit_plan again", the model sometimes resubmitted unchanged todos, so the user saw their feedback ignored. Other times it edited the todos and never resubmitted, and the run stalled with nothing waiting for approval. Without "a new question starts again at step 1", the model treated a follow-up as part of the approved plan and retrieved with no approval for the new question. A small addition to the same question is the exception, and [Step 8c](step-8c-plan-lifecycle.md) covers how an extension keeps the current plan.
 
-### Ordering the model's reasoning
+### Order the model's reasoning
 
-Some rules the code physically cannot impose because there is no code between the model's thoughts. Evaluation order is one.
+A source may cover some countries and not others, so routing depends on the entities. The prompt fixes the order:
 
-> Resolve the entities FIRST — fill any missing country or brand from context — BEFORE deciding routing and BEFORE asking any clarification.
+> Resolve the entities FIRST, filling any missing country or brand from context, BEFORE deciding routing and BEFORE asking any clarification.
 
 ```text
-❌ WRONG ORDER — route first, resolve entities later:
+Question: "Give me my sales"
 
-  Question: "Give me my sales"
+Wrong order
+  route:    "sales" questions go to SOURCE_A
+  resolve:  "my" means the user's default, CANADA
+  result:   SOURCE_A does not cover CANADA, so the plan cannot be served
 
-  Step 1: Pick source
-    Model picks SOURCE_A (handles "sales" questions)
-
-  Step 2: Resolve entities
-    "my" → user default is CANADA
-    SOURCE_A does not cover CANADA
-
-  Result: plan routes to a source that cannot serve the entity
-          → retrieval fails, or wrong data returned
-
-──────────────────────────────────────────────────────────────
-
-✅ RIGHT ORDER — resolve entities first, then route:
-
-  Question: "Give me my sales"
-
-  Step 1: Resolve entities
-    "my" → user default is CANADA, brand = BRAND_C
-
-  Step 2: Pick source
-    CANADA + BRAND_C → SOURCE_B handles this combination
-
-  Result: correct source chosen for the correct entity ✓
+Right order
+  resolve:  "my" means CANADA and BRAND_C
+  route:    SOURCE_B covers CANADA and BRAND_C
 ```
 
-No code sits between "the model reads the question" and "the model picks a source." The prompt is the only place to fix this ordering.
+Only the prompt can set the order of the model's reasoning. Code could still check the result, though ours does not. `submit_plan` receives both the resolved entities and each step's `[source:]` tag, so it could refuse a plan that routes a country to a source that does not cover it.
 
-### The priority stack
+### Say which input wins { #the-priority-stack }
 
-> Entities named explicitly in the question always win over the defaults in the context block.
+> Entities named explicitly in the question always win over defaults.
 
-This is the plan-time bug from [Step 2](step-2-context-injection.md): a correct default outranks the user's explicit entity because of where it sits in the prompt.
+Without this line, a user whose defaults said Australia asked for sales in Germany and occasionally got a plan for Australia. [Step 2](step-2-context-injection.md#a-correct-default-can-still-beat-the-user) tells that bug. Deciding which entity in a sentence overrides a default is a reading of language, so this rule stays in the prompt. It works at plan time. After approval it does not help when the country arrived through refine feedback, as the next section shows.
 
-```text
-What the model actually sees (one flat prompt):
+## A default that came back after approval { #the-case-that-has-to-be-both }
 
-  ┌─────────────────────────────────────────┐  ← HIGH salience (top of prompt)
-  │  [User context]                         │
-  │  User defaults: AUSTRALIA / BRAND_A     │  ← injected by middleware
-  │  [/User context]                        │
-  │                                         │
-  │  Give me GERMANY sales for BRAND_B      │  ← user's actual question
-  └─────────────────────────────────────────┘  ← LOWER salience (bottom)
-
-❌ WITHOUT priority rule:
-   Model sees AUSTRALIA at high salience → plans for AUSTRALIA
-   User asked for GERMANY → wrong country, 200 OK
-
-✅ WITH priority rule in prompt:
-   "Entities named in the question always override defaults"
-   Model reads GERMANY in the question → applies priority rule → plans for GERMANY
-```
-
-The code never sees the defaults, because middleware injects the context block into the model request and never checkpoints it. Only the model can apply the precedence, and only if told to.
-
-## The Case That Has To Be Both
-
-The sharpest example is a rule that is enforced by *neither* side cleanly. During execution, middleware still injects defaults on every model call; it does not know what phase the run is in. But the human already approved a plan with specific entities.
-
-Quick vocabulary check:
-
-- **Raw question** is only what the user typed.
-- **Model input** is the full bundle the LLM receives after code adds context, history, tool results, and the raw question.
+Context middleware attaches the user's defaults to the latest message the user wrote, on every model call. It does not know which phase the run is in. Refine feedback comes back to the model as the gate's tool result, not as a user message. Step through one way that leaves the wrong country in charge:
 
 <div class="scrubber" data-scrubber markdown="0">
   <div class="scrubber-stage">
     <div class="scrubber-step">
-      <span class="scrubber-time">Planning · default is only a fallback</span>
-      <div class="scrubber-caption">Middleware adds the user's default country, Australia. The user's question explicitly asks for Germany, so the model should resolve Germany.</div>
-      <pre class="scrubber-item">[User context] defaults: AUSTRALIA [/User context]
-"Give me GERMANY sales"
+      <span class="scrubber-time">Planning · the default fills the gap</span>
+      <div class="scrubber-caption">The question names no country, so the model takes the default, Australia. That is correct.</div>
+      <pre class="scrubber-item">[user] [User context] defaults: AUSTRALIA [/User context]
+       "Give me sales for BRAND_A"
 
-resolved entity = GERMANY   <span class="ok">question wins</span></pre>
+plan country = AUSTRALIA   <span class="ok">default used as a fallback</span></pre>
     </div>
     <div class="scrubber-step">
-      <span class="scrubber-time">Approval · Germany becomes final</span>
-      <div class="scrubber-caption">The human approves the plan. Execution should now follow the locked plan's entities, not re-run entity resolution from scratch.</div>
-      <pre class="scrubber-item">locked plan:
-  country = GERMANY
-  status = approved   <span class="ok">final for this run</span></pre>
-    </div>
-    <div class="scrubber-step">
-      <span class="scrubber-time">Execution · middleware injects again</span>
-      <div class="scrubber-caption">On a later model call, the same context middleware adds Australia again. That default is now stale for this run, but it appears near the top of the prompt.</div>
-      <pre class="scrubber-item">top of prompt:
-  [User context] defaults: AUSTRALIA [/User context]   <span class="warn">freshly injected</span>
+      <span class="scrubber-time">Refine · Germany arrives as a tool result</span>
+      <div class="scrubber-caption">The human asks for Germany. The feedback reaches the model as the gate's reply, and the model edits the plan.</div>
+      <pre class="scrubber-item">[tool] The user requested changes to the plan: make it Germany
 
-conversation history:
-  [tool] Plan approved: GERMANY   <span class="ok">older message</span></pre>
+plan country = GERMANY</pre>
     </div>
     <div class="scrubber-step">
-      <span class="scrubber-time">Without invariant · wrong report</span>
-      <div class="scrubber-caption">If the prompt lets the model re-resolve during execution, it may pick the high-salience Australia default and produce a normal-looking report for the wrong country.</div>
-      <pre class="scrubber-item">model re-resolves from context
+      <span class="scrubber-time">Approval · Germany is final</span>
+      <div class="scrubber-caption">The human approves. The gate locks the plan and tells the model to execute it.</div>
+      <pre class="scrubber-item">[tool] Plan approved and locked. Execute the research steps now, exactly as planned.
+
+locked plan: country = GERMANY   <span class="ok">final for this run</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Execution · the block is injected again</span>
+      <div class="scrubber-caption">On every execution call, middleware attaches the defaults to the user's message again. That message still names no country. Germany appears only in tool results.</div>
+      <pre class="scrubber-item">[user] [User context] defaults: AUSTRALIA [/User context]   <span class="warn">injected again</span>
+       "Give me sales for BRAND_A"
+[tool] ... make it Germany
+[tool] Plan approved and locked ...</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Without a rule · wrong report</span>
+      <div class="scrubber-caption">"The question wins" does not help, because the user's message names no country. The model resolves the entities again and writes a normal-looking report.</div>
+      <pre class="scrubber-item">model resolves again from the user's message
 country = AUSTRALIA
 
-report country = AUSTRALIA   <span class="bad">silent failure</span></pre>
+report country = AUSTRALIA   <span class="bad">no error</span></pre>
     </div>
     <div class="scrubber-step">
-      <span class="scrubber-time">With invariant · correct report</span>
-      <div class="scrubber-caption">The prompt line is load-bearing: once the plan is locked, its entities are final. The context block may still be present, but it cannot override the approved plan.</div>
-      <pre class="scrubber-item">prompt invariant:
-  locked plan entities are FINAL
-  never re-resolve from context during execution
+      <span class="scrubber-time">With the rule · correct report</span>
+      <div class="scrubber-caption">The block itself says that a locked plan's entities win over its defaults.</div>
+      <pre class="scrubber-item">block rule: a locked plan's entities win over these defaults
 
 report country = GERMANY   <span class="ok">correct</span></pre>
     </div>
   </div>
 </div>
 
-Germany did not appear randomly. It entered the run when the user explicitly asked for Germany, then became durable when the human approved a plan whose entities said Germany. The bug is that Australia kept re-entering later as injected default context.
+### The code fix we did not ship
 
-This differs from the priority-stack bug above. The model read Germany correctly at plan time. It forgot during execution that Germany was already final.
+The obvious fix was a gate in code: skip the injection once `plan["status"] == "locked"`. Code can skip an injection, and the plan's status is right there in state.
 
-The obvious fix was wrong. Gating injection on `plan["status"] == "locked"` breaks multi-turn sessions, because the previous question's locked plan still sits in the `plan` channel while a new question is entering planning. The fix that shipped writes the rule into the context block itself:
+The status was the wrong signal. The `plan` channel keeps its value across turns. When the user asks a new question on the same thread, the channel still holds the previous question's locked plan. The new question is in planning and needs its defaults, and the gate would have dropped them because it read "locked". The status says what happened to the last plan. It does not say which phase the current model call is in. [Chapter 2](ch2-designing-a-deep-agent.md#fixing-it-for-real) writes this out as a premise that a two-turn test proves false.
 
-```python
-"[User context - entities named explicitly in the question always win over these defaults, "
-"and once a research plan is approved and locked, the locked plan's entities "
-"win over these defaults]\n"
-```
+**Principle · Attack the Premise.** When a fix reads state to decide something, write down what it assumes that state means, and test that before you trust the fix. Here the premise was "plan status tells a model call which phase it is in", and one follow-up question on the same thread disproves it.
 
-and adds one sentence to the execute step: "The [User context] block is for plan-time entity resolution only. Once the plan is locked, never re-resolve entities from it."
+### The options, and what we chose
 
-There is no code that can detect "the model re-resolved an entity mid-execution." The prompt is the only thing holding this invariant. When this line was missing, the model produced a confident, well-formatted report for the wrong country.
+| Option | What it reads | Outcome |
+|---|---|---|
+| Skip injection when the plan is locked | `plan.status` | Rejected. The field outlives the turn. |
+| Skip injection when an approval came after the user's latest message | Message order, or a per-cycle stamp | Possible. Not built. |
+| Take each step's entities from the locked plan in code, not from the model | The locked plan | Possible. It removes the chance to re-resolve at all. Not built. |
+| Put the rule in the block the model reads | Nothing. The model applies it | Shipped. |
 
-**Know which invariants have no structural enforcement, and treat those prompt lines as load-bearing.**
-
-## Clarification Is A Control-Flow Event
-
-A clarification is any turn where the system asks the user something instead of answering. The prompt shapes the wording, but which kind of pause it is decides the machinery. Only the plan gate leaves a pending `interrupt()`. A source asking back mid-retrieval completes the run normally, and the user's answer arrives as a fresh invocation on the same `thread_id`, not as `Command(resume=...)`. [Step 8b · Clarifications](step-8b-clarifications.md) covers all four kinds and who enforces each.
-
-## Budgets Meter Depth, Not Breadth
-
-A deep agent needs a real loop bound that fits its execution shape. Counting individual tool calls punishes parallel fan-out, which a research agent should use to reduce wall-clock time. The production design instead meters retrieval rounds:
-
-| Bound | Default | Behavior |
-|---|---:|---|
-| Retrieval rounds per plan cycle | 6 | Gracefully route to the exit path; sufficiency and reporting still run. |
-| Graph recursion limit | 50 | Backstop only; hitting it is a terminal graph failure. |
-| SQS receives | 3 | Attempts 1-2 can redeliver; attempt 3 is poison-pill handling. |
-
-A round is one model turn that issued one or more retrieval calls. A turn that queries three sources in parallel spends one round, not three. Gap-fill turns from the sufficiency gate spend the same budget, and the budget resets when a genuinely new question opens a new plan cycle.
-
-## Grounding: The Purely-Prompt Invariant
-
-The clearest case of a prompt-only rule is grounding: making sure every number in the report came from a real tool call, not from the model's memory.
+We chose the prompt rule. Our reasoning was that a code gate which has to reason about state shared across turns had just been wrong in the obvious way, and a rule placed next to the defaults travels with them. The rendered block:
 
 ```text
-❌ WITHOUT grounding rule:
-
-  Step 2: query market data for BRAND_C market share
-    → API timeout, retrieval fails
-
-  Base prompt says: "keep iterating until the task is done"
-  Model reads this as: "find another way to get the number"
-  Model's other way: its training data
-
-  Report includes:
-  "BRAND_C market share last quarter: approximately 30%"
-                                      ↑
-                              fabricated from training data
-                              looks identical to real data
-                              in a regulated domain = compliance violation
-
-──────────────────────────────────────────────────────────────
-
-✅ WITH grounding rule:
-
-  "Ground the report ONLY in approved tool results.
-   If retrieval fails, mark the step completed and state
-   that retrieval failed. Never estimate or approximate."
-
-  Step 2: query market data → fails
-
-  Report includes:
-  "BRAND_C market share: retrieval failed for this step.
-   Data not available in this report."
-                          ↑
-                    honest, auditable, compliant
+[User context]
+(entities named explicitly in the question always win over anything below, and once a research
+ plan is approved and locked, the locked plan's entities win over these defaults)
+User defaults: Country: AUSTRALIA, Brand: BRAND_A. Use these when the question says "my" or omits
+ country/brand.
 ```
 
-This cannot be code, because there is no way to detect at inference time whether a specific sentence in the model's output came from a tool result or from its training data. The enforcement surface is the prompt only.
-
-Two wording details, each scar tissue from a real failure:
+The EXECUTE step in the system prompt says it a second time:
 
 ```text
-"Never state, estimate, OR approximate"
-         ↑        ↑           ↑
-   Three verbs because the model negotiates one verb at a time:
-   - told not to STATE → it estimates ("approximately 34%")
-   - told not to estimate → it gives a range ("between 30-40%")
-   - all three blocked → it stops
+The locked plan's entities are FINAL — never re-resolve entities from the [User context] block during execution.
 ```
+
+The cost is that no code checks it. Those two sentences are the whole enforcement. If you build this, keep a regression test that approves a plan for one country, with a different default in the profile and the change made through refine feedback, and checks the country in the report. The third option in the table would move the guarantee into code.
+
+## How a prompt rule gets its wording { #grounding-the-purely-prompt-invariant }
+
+Grounding means every number in the report comes from a tool result. Code can check numbers against logged tool results after the report is written. Only the prompt can stop the model from writing a number from memory in the first place.
+
+The framework pushes the other way. The Deep Agents base prompt, added after ours, tells the agent to keep working until the task is done. After a failed retrieval, the model can read that as "find the number another way", and the other way is its own memory. A remembered market share placed next to retrieved figures looks exactly like data.
+
+The rule as shipped:
+
+> Ground the final report ONLY in `query_source` results. If a call returns `success=false`, mark that step `completed` with `write_todos` and state plainly in the report that this step's retrieval failed. Never fill the gap from your own knowledge, and never state, estimate, or approximate metrics not present in a tool result. If every retrieval fails, report that and stop.
+
+Most of that wording records a way the model got around an earlier version. The plan-format rules were built the same way. The closing "report that and stop" is different: it is there to counter the base prompt's pressure to keep going.
+
+| Wording | What the model did before it |
+|---|---|
+| "state, estimate, or approximate" | Told not to state a figure, it estimated one ("approximately 40%"). Told not to estimate, it gave a range. |
+| "mark that step `completed`" | It wrote a `failed` status, which the plan format does not have. |
+| "exactly ONE source ID, never `+`, never `BOTH`" | It wrote `[source: SOURCE_A + SOURCE_B]` and `[source: BOTH]`. The parser reads one word after `source:`. |
+| "do NOT create a step, never write `[source: NONE]`, never invent a source ID" | When no source covered part of a question, it tried all three. |
+
+The `failed` row hid. One pure function, `project_plan`, turns the model's todos into the typed plan. The gate uses it for the plan it saves, and the event stream uses it on every `write_todos` call, reading the tool's arguments, so the user sees the plan build step by step. Its status map translated the three known statuses and mapped anything else to `pending`. A step that had finished, and failed, showed as one that had never started, in the saved plan and in the live view, and nothing raised an error.
+
+??? tip "New to this? A fallback value can hide a bad input"
+
+    Code that reads model output often maps anything unexpected to a safe-looking default. The default is valid, so nothing downstream notices that the input was not. A strict reader refuses the value, and the mistake shows up where it happened. In a typed schema, the same check is a `Literal["pending", "in_progress", "completed"]` field, and the validation error goes back to the model as the tool's result so it can try again.
+
+    === "Python"
+
+        ```python
+        VALID = {"pending", "in_progress", "completed"}
+
+        def status_lenient(raw):
+            return raw if raw in VALID else "pending"   # "failed" now looks unstarted
+
+        def status_strict(raw):
+            if raw not in VALID:
+                raise ValueError(f"unknown step status: {raw!r}")
+            return raw
+
+        print(status_lenient("failed"))   # pending
+        try:
+            status_strict("failed")
+        except ValueError as e:
+            print(e)                      # unknown step status: 'failed'
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        const VALID = new Set(["pending", "in_progress", "completed"]);
+
+        function statusLenient(raw) {
+          return VALID.has(raw) ? raw : "pending";   // "failed" now looks unstarted
+        }
+
+        function statusStrict(raw) {
+          if (!VALID.has(raw)) throw new Error(`unknown step status: ${raw}`);
+          return raw;
+        }
+
+        console.log(statusLenient("failed"));   // pending
+        try {
+          statusStrict("failed");
+        } catch (e) {
+          console.log(e.message);               // unknown step status: failed
+        }
+        ```
+
+The prompt line fixed the status the model had invented. A reader that refuses unknown statuses would also catch the next one. In a projection that runs during streaming, refusing should not mean raising and killing the run. Mark the step invalid where the user can see it, and have the gate refuse to submit a plan that contains one, so the model hears about it in the tool result.
+
+**Principle · Encode Lessons in Structure.** When the prompt writes a format that code reads, the prompt and the reader are one contract. Each prohibition added to the prompt is a lesson the reader can learn too, by refusing the value instead of mapping it to something valid.
+
+## Deliver the next instruction as a tool result
+
+After the human decides, the model has to know what to do next. The system prompt explains each phase, but it sits at the start of a long context. The gate's reply to `submit_plan` arrives as a [ToolMessage](glossary.md#toolmessage), the last thing the model reads before it chooses its next call:
 
 ```text
-"Mark the step COMPLETED" (not "failed")
-         ↑
-   The model invented a "failed" status the status map didn't recognize
-   → silently coerced back to "pending"
-   → finished-and-failed step looked un-started
-   → executor retried it forever
-
-   A failed retrieval IS a completed step. The outcome is prose, not data.
+approve:  "Plan approved and locked. Execute the research steps now, exactly as planned."
+refine:   "The user requested changes to the plan: {feedback}
+           Update the todo list with write_todos to reflect this feedback, then call
+           submit_plan again. Do not start any retrieval yet."
 ```
 
-## Deliver The Next Instruction As A Tool Result
-
-After the human approves or refines, the model needs to know what to do next. There are two places to put that instruction:
-
-```text
-OPTION A — system prompt only:
-
-  System prompt: "Step 4: once locked, execute the research steps."
-                          ↑
-                  written at the TOP of context,
-                  far from the model's current position
-                  (the model just finished a tool call)
-
-  Model's attention is on the most recent messages.
-  System prompt instruction gets "forgotten" in long conversations.
-  Model sometimes re-enters planning instead of executing. ✗
-
-──────────────────────────────────────────────────────────────
-
-OPTION B — ToolMessage (RIGHT next to where the model is):
-
-  [system prompt] "Step 4: once locked, execute..."  ← pre-explains the concept
-
-  ... many tool messages and model turns later ...
-
-  [ToolMessage from submit_plan]
-  "Plan approved and locked. Execute the research steps now,
-   exactly as planned."                              ← immediate, high salience ✓
-
-  Model is deciding what to call next.
-  The ToolMessage return value is the last thing it read.
-  It executes. ✓
-```
-
-System prompt and ToolMessage work together: the system prompt *teaches* the model what each message means ("step 4 = execute"), and the ToolMessage *triggers* it at the right moment with high salience.
-
-## A Versioning Note
-
-Ship the prompt with a version string (`PROMPT_VERSION = "2.2"`) carried as trace metadata, so you can tell which prompt produced a given run. The convention: bump once per shipped change, never per edit inside an unmerged branch. The version answers "which prompt produced this trace," not "which local draft."
+The numbered steps in the system prompt teach the model what "approved and locked" means. The tool result is the only signal it gets about which way the human decided. Clarifications follow different machinery. Only the plan gate leaves a pending `interrupt()`, and [Step 8b · Clarifications](step-8b-clarifications.md) covers the other three kinds.
 
 ## Guardrails
 
-- For every rule, ask whether code can enforce it deterministically; if yes, it is not a prompt's job
-- Remove forbidden tools from the request instead of forbidding them in prose
-- Keep gate sequencing, status transitions, and concurrency entirely in code
-- Reserve the prompt for judgment and for invariants with no structural enforcement
-- Treat those unenforceable prompt lines as load-bearing; they are the only thing holding the invariant
-- Enumerate the exact misbehaviors when the model negotiates around a rule
-- Number and name workflow phases so the model can locate itself
-- Deliver post-decision instructions as tool results, not only as system-prompt text
+- Before you move a rule into code, write down the signal the code will read and test what it means on the next turn.
+- Know which of your boundaries no code enforces, and list them.
+- Keep a regression test for each prompt rule that no code checks.
+- When the model finds a way around a rule, add that way to the rule's wording.
+- When code reads what the model writes, make it refuse values outside the format.
 
 ---
 
 !!! check "You should now understand"
-    - Why prompts should shape judgment but not enforce deterministic boundaries
-    - Why forbidden tools should be removed from the request instead of prohibited in prose
-    - Why a public `query_source` example may stand for several production retrieval tools
-    - Why workflow phases should be numbered and named
-    - Why grounding is a prompt-only invariant unless you add provenance and audit
-    - Why post-approval instructions are more salient as tool results than buried prompt text
+    - Why a gate on plan status would have broken follow-up questions
+    - Which boundary in this agent only the prompt holds, and what would move it into code
+    - Why removing a tool from the request still leaves it callable by name
+    - How the grounding rule's wording was built from the model's workarounds
+    - Why a lenient parser can hide a prompt rule the model broke
 
 ??? question "Try this"
-    **You need the agent to never call retrieval tools before plan approval. Should that rule live in the prompt or code?**
+    **The agent writes step statuses, and code turns them into the progress view. The model starts writing `skipped` for steps it decides not to run. Do you fix the prompt or the code?**
 
     ??? success "Answer"
-        Code. The approval gate should structurally pause execution, and middleware should remove tools that are not allowed in the current phase. The prompt can explain the workflow, but it should not be the only thing preventing an expensive or unauthorized tool call.
+        First decide whether the user should see a skipped step. If they should, add `skipped` to the format, in the reader and in the prompt, and have the report say why each skipped step was not run. If they should not, make the reader refuse `skipped` and tell the prompt what to do instead. In both cases the reader stops mapping unknown values to `pending`, so the next new status shows up as an error and not as a step that looks unstarted.
 
-*Next: [Step 8a · Reactive mode and its prompt](step-8a-reactive-mode-prompt.md) — the one-pass contrast case, before the deep dives that build on this prompt.*
+*Next: [Step 8a · Reactive mode and its prompt](step-8a-reactive-mode-prompt.md), the one-pass contrast case, before the deep dives that build on this prompt.*
