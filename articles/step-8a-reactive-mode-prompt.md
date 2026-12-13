@@ -8,7 +8,7 @@ summary: "Reactive mode, the one-pass contrast case, and why two modes over one 
 
 > **Design question:** [Do I need a deep agent at all?](ch2-designing-a-deep-agent.md#do-you-need-a-deep-agent) · **Principles:** Laziness Protocol
 
-A user uploaded a slide deck in deep mode and asked the agent to reproduce each slide. The answer came back as markdown tables with no charts. Reactive mode already drew charts from a turn's file tables. Deep mode's exit node, the code that writes the final answer, had its own report code, and that code drew no charts on a turn with no plan. The fix was to run reactive mode's chart assembly over the turn's file tables ([Case study 2](case-study-2-files-across-turns.md#bug-catalog-symptom-cause-fix-lesson) lists it).
+A user uploaded a slide deck in deep mode and asked the agent to reproduce each slide. The answer came back as markdown tables with no charts. Reactive mode already drew charts from a turn's file tables. Deep mode's exit node, the code that writes the final answer, had its own report code, and that code drew no charts on a turn with no plan. The fix was to run reactive mode's chart assembly over the turn's file tables ([Case study 2](case-study-2-files-across-turns.md#bug-catalog) lists it).
 
 It was not the only chart failure on a deep exit branch. A plan that stayed `locked` after its report made every later turn look planned, so the wrong exit branch ran and again no charts came out ([Step 8c](step-8c-plan-lifecycle.md) is about that bug). Both times reactive mode was fine and one deep exit branch was not.
 

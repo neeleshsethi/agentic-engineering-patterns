@@ -63,7 +63,7 @@ The requirement in bold drives more decisions than any other. Each question belo
     No. The object store is the only store. A per-file manifest (`probe.json`) describes the parts. A per-chat `bound-ids.json` is the binding table, updated with conditional writes (`If-Match` / `If-None-Match`) as a compare-and-set. That is enough because there is one write pattern (append an id) and every read is by key. It is the same conditional-write idea as the lock in [Bridge · DynamoDB conditional writes and SQS](bridge-dynamodb-and-sqs.md), on a different store.
 
 ??? question "Can the governed data sources read the file?"
-    No, and code enforces it. That is the bug at the top of this page. A check refuses any source question that names an uploaded file, in both agent modes ([reactive and deep](case-study-2-files-across-turns.md#reactive-versus-deep-one-tool-set-two-harnesses)), and the prompt rule says the same.
+    No, and code enforces it. That is the bug at the top of this page. A check refuses any source question that names an uploaded file, in both agent modes ([reactive and deep](case-study-2-files-across-turns.md#reactive-versus-deep)), and the prompt rule says the same.
 
 ??? question "Who draws the charts: the source, the model, or us?"
     We do. Sources return plottable tables, and our chart assembly draws them. The model only **pins** which table to draw as which chart type. Asking a text-to-SQL source to "create a line chart" broke things, so source questions now ask for data only. ([Case study 3](case-study-3-chart-agent.md) revisits this choice.)
