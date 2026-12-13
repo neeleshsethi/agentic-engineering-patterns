@@ -1,7 +1,8 @@
 site_name: Agentic Engineering Patterns
 site_description: >-
-  A learning series on building production agent systems that fail loudly, not
-  silently — state, streaming, locking, durable runs, and prompt design.
+  A series for engineers designing agents, taught from the architecture mistakes
+  we made building one: state, context, human approval, streaming, locks, queues
+  and prompts.
 site_author: Neelesh Sethi
 
 # The articles/ directory is the site content.

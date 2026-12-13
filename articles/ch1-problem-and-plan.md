@@ -4,7 +4,7 @@ summary: "Who this series is for, the mistakes it teaches from, the agent we bui
 
 # Chapter 1 · Problem, design, and implementation plan
 
-This series is for engineers designing an agent that real users will depend on. It teaches from the architecture mistakes we made building one, and from the small things behind them that nobody warned us about.
+This series is for engineers designing an agent that real users will depend on. It teaches from the architecture mistakes we made building one.
 
 Most of those mistakes were not exotic. Each was a design decision we did not know we were making, so we made it by default:
 
@@ -15,35 +15,36 @@ Most of those mistakes were not exotic. Each was a design decision we did not kn
 | The turn's save was cancelled whenever the browser closed the stream | Which code owns work that must finish | [Step 5](step-5-streaming-and-background-work.md) |
 | A finished run deleted a newer request's lock | Whether every write to a lock proves ownership | [Step 6](step-6-distributed-locks.md) |
 
-[Capstone 1](capstone-1-nine-silent-failures.md) tells all nine in full. Each page in the series takes one of these decisions, lays out the options, says what we chose and what it cost, and names the technique in the words the rest of the field uses.
+[Capstone 1](capstone-1-nine-silent-failures.md) tells these four and five more in full.
+
+Here is the third one in a few sentences, because it shows the shape of most of them. A run finished, and the server streamed a final `end` frame to the browser and then saved the turn:
+
+```python
+yield end_event
+await save_to_database(...)
+```
+
+Our frontend closes the stream the moment it sees `end`, which is correct client behaviour. The server framework cancels the response when the client leaves, so the save was cancelled too. The user saw the whole answer, the request returned `200 OK`, and the turn was missing from history. The fix was to start the save as its own task before sending `end`. The general lesson is that any write placed after a stream's last frame runs only as long as the client allows, so work that must finish has to start before that frame.
 
 ## The agent we built
 
 You need a concrete agent to make these decisions about, so the series follows one.
 
-A user asks a business question. The agent drafts a research plan. A human reads the plan and approves it before any expensive tool runs. Then the agent carries the plan out over many tool calls and up to forty minutes, and produces a sourced report.
+A user asks a business question. The agent drafts a research plan. A human reads the plan and approves it before any expensive tool runs. Then the agent carries the plan out over many tool calls and up to forty minutes, and produces a sourced report. Its working state lives in a database, not in one process, so the run can pause and resume. We call this a **deep agent**. The contrast case is a one-pass agent that calls a tool once and answers, which this series calls reactive mode ([Step 8a](step-8a-reactive-mode-prompt.md)).
 
-This is a **deep agent**: one that drafts a multi-step plan, waits for a human to approve it, then carries it out over many tool calls and many minutes. Its working state lives in a database, not in one process, so the run can pause and resume. The contrast case is a one-pass agent that calls a tool once and answers, which this series calls reactive mode ([Step 8a](step-8a-reactive-mode-prompt.md)).
-
-The tutorial loop (call the model, run a tool, return the answer) hides most of the decisions in the table above. They appear the moment the agent has to wait for a person, run longer than one request, or be resumed by a different process. That is where our mistakes came from.
+The tutorial loop (call the model, run a tool, return the answer) hides most of the decisions in the table above. They appear the moment the agent has to wait for a person, run longer than one request, or be resumed by a different process.
 
 ## The design decisions
 
-Six decisions shape the implementation. [Chapter 2](ch2-designing-a-deep-agent.md) argues each one as the answer to a design question, so here they get one line each.
-
-1. **Make state durable**, so a run survives a different request, worker, or deploy. See [what the nouns are and what states they can be in](ch2-designing-a-deep-agent.md#nouns-and-states).
-2. **Inject context at a controlled boundary.** See [where the boundaries are](ch2-designing-a-deep-agent.md#boundaries).
-3. **Plan before execution**, with a human approving the plan. See [where the human comes in](ch2-designing-a-deep-agent.md#where-the-human-comes-in).
-4. **Name every moving part.** See [what the nouns are](ch2-designing-a-deep-agent.md#nouns-and-states).
-5. **Separate progress from truth.** See [what happens when two things happen at once](ch2-designing-a-deep-agent.md#two-at-once).
-6. **Use code for boundaries and prompts for judgment.** See [where the boundaries are](ch2-designing-a-deep-agent.md#boundaries).
+[Chapter 2](ch2-designing-a-deep-agent.md) works out the design as answers to eleven questions, from what "done" means to how you fix a bug for real. [The design on one page](ch2-designing-a-deep-agent.md#the-design-on-one-page) lists each question with the decision we made.
 
 ## The implementation plan
 
 We will build the system in this order:
 
 ```text
-Chapter 2   Designing a deep agent: the questions to ask
+Chapter 1   Problem, design, and implementation plan
+Chapter 2   Designing a deep agent
 Chapter 3   End-to-end architecture and orchestrator flow
 Step 1      State and checkpoints
 Step 2      Context injection
@@ -55,9 +56,13 @@ Step 6      Distributed locks
 Step 7      Queue and worker execution (7a: the event feed)
 Step 8      Orchestrator prompt (8a to 8e: reactive mode, clarifications,
             plan lifecycle, carryover, code layout)
-Capstones   Nine silent failures; when the score passes
+Capstone 1  Nine silent failures
+Bridge      Evaluation
+Capstone 2  What the model sees, and what it may do
+Case studies 1 to 4: file uploads, files across turns, the chart agent
 ```
-Identifiers make more sense after you have seen a plan pause and resume. Locks make more sense after the browser can double-click approval. Prompt design makes more sense after code already owns the boundaries.
+
+The order is chosen so each step has what it needs. Identifiers, locks and prompt design each make more sense after you have seen, in turn, a plan pause and resume, a browser double-click approval, and code take ownership of the boundaries.
 
 ## The lifecycle of a single run
 
@@ -70,9 +75,9 @@ flowchart LR
     C --> D{Human<br/>approval}
     D -->|approved| E[Queue<br/>FIFO]
     E --> F[Worker<br/>picks up]
-    F --> G[Graph runs<br/>step by step]
-    G --> H[Checkpoint<br/>after each step]
-    G --> I[Streamed progress<br/>→ browser]
+    F --> G[Agent works<br/>through the plan]
+    G --> H[Checkpoint<br/>after each super-step]
+    G --> I[Streamed progress<br/>to the browser]
     H --> J[Final report<br/>persisted]
 ```
 
@@ -90,15 +95,15 @@ Here is what happens at each stage and what can go wrong at each boundary.
 
 **Worker.** A background worker dequeues the job and begins executing the plan. The worker is independent of the API process. It may run on a different machine, across a deploy boundary, or restart after a crash without the user knowing anything changed. [Step 7](step-7-queue-and-worker-execution.md) covers this.
 
-**Graph runs step by step.** The worker runs the plan as a LangGraph graph, one node per step. Each node reads from state, does its work, and writes results back. [Step 1](step-1-state-and-checkpoints.md) covers how that state works.
+**The agent works through the plan.** The worker resumes the agent's LangGraph graph. The approved plan steps are the model's to-do list, and the model works through them with its tools, reading from state and writing results back. [Step 1](step-1-state-and-checkpoints.md) covers how that state works.
 
-**Checkpoint after each step.** After every node, LangGraph persists a checkpoint: a complete snapshot of state at that point. If the worker crashes at step 4, a new worker reads the checkpoint and resumes from step 4 instead of starting over. [Step 1](step-1-state-and-checkpoints.md) covers checkpoints.
+**Checkpoint after each super-step.** LangGraph saves a checkpoint, a complete snapshot of state, after each super-step of the graph. One super-step can hold several model calls. If the worker dies, a new one reloads the last checkpoint and re-runs only the work since then. [Step 1](step-1-state-and-checkpoints.md) covers checkpoints, and [Step 7](step-7-queue-and-worker-execution.md) covers what a crash re-runs.
 
-**Streamed progress → browser.** As the graph runs, it emits progress events over SSE (server-sent events). The browser shows the report being built section by section. The SSE connection is ephemeral, and closing the browser must not stop the work. [Step 5](step-5-streaming-and-background-work.md) covers this.
+**Streamed progress.** As the graph runs, it emits progress events over SSE (server-sent events). The browser shows the report being built section by section. The SSE connection is ephemeral, and closing the browser must not stop the work. [Step 5](step-5-streaming-and-background-work.md) covers this.
 
-**Final report persisted.** When the graph completes, the finished report is written to durable storage. The user can reload, share the link, or return a week later.
+**Final report persisted.** When the run completes, the finished report is written to durable storage, so the user can reload the page or come back a week later. [Step 7](step-7-queue-and-worker-execution.md) covers how the worker finishes a run.
 
-## Where the decisions hide
+## Where one component hands off to another
 
 Each stage of that run happens in a different place:
 
@@ -108,16 +113,15 @@ Each stage of that run happens in a different place:
 - The **checkpoint store** keeps state across crashes and deploys.
 - The **stream** shows the browser live progress without keeping the work alive.
 
-Every hand-off between two of these is a decision about who owns what. Most of our mistakes sat at one of those hand-offs, and most of them did not throw an error. The run finished, and the answer was still wrong. The rest of the series takes the hand-offs one at a time.
+Every hand-off between two of these is a decision about who owns what. Most of our mistakes sat at one of those hand-offs, and most of them did not throw an error. The rest of the series takes the hand-offs one at a time.
 
 ## Terms you'll meet
 
 Chapters 2 and 3 use these words before the steps that teach them. One sentence each is enough to keep reading. Each links to its glossary entry and names the page that teaches it properly.
 
-- **[Deep agent](glossary.md#deep-agent).** An agent that plans, pauses for approval, then executes over many steps with its state in a database. Defined above.
 - **[Checkpoint](glossary.md#checkpoint).** The saved copy of the graph's state after each step. Any process can reload it and continue the run. Taught in [Step 1](step-1-state-and-checkpoints.md).
 - **[Interrupt](glossary.md#interrupt).** The `interrupt()` call that pauses the graph to wait for a human. The pause is written into the checkpoint, so the HTTP request can end. Taught in [Step 3](step-3-planning-and-human-approval.md).
-- **[SQS FIFO queue](glossary.md#fifo-queue).** An AWS queue that will not hand out a second message for a conversation while the first is still being worked on. That gives one worker per conversation. Introduced in the [DynamoDB and SQS bridge](bridge-dynamodb-and-sqs.md), used in [Step 7](step-7-queue-and-worker-execution.md).
+- **[SQS FIFO queue](glossary.md#fifo-queue).** An AWS queue that will not hand out a second message for a conversation while the first is still being worked on. Step 7 shows why a lock still backs it, because a run that outlives the queue's timeout can be handed to a second worker. Introduced in the [DynamoDB and SQS bridge](bridge-dynamodb-and-sqs.md), used in [Step 7](step-7-queue-and-worker-execution.md).
 - **[DynamoDB](glossary.md#dynamodb-terms) and [conditional write](glossary.md#conditional-write).** DynamoDB is the AWS database that holds checkpoints, run-state, locks and events. A conditional write succeeds only if a condition is true at that instant, so two racing writers get exactly one winner. Introduced in the bridge, used for locks in [Step 6](step-6-distributed-locks.md).
 - **[Worker](glossary.md#worker).** A background process that takes an approved run off the queue and executes it, separate from the API process that handled the request. Taught in [Step 7](step-7-queue-and-worker-execution.md).
 - **[Carryover](glossary.md#carryover).** Reusing what an earlier turn already resolved or retrieved, instead of asking or querying again. Taught in [Step 8d](step-8d-carryover-and-data-manifest.md).
@@ -135,6 +139,6 @@ Chapters 2 and 3 use these words before the steps that teach them. One sentence 
     **Your team builds a request handler that calls an LLM, lets it pick tools, and returns the result, all in one HTTP request. They want to add human approval before any expensive tool runs. A colleague says: "Easy, just interrupt the function, wait for the approval callback, then resume." What breaks with that design, and what has to change?**
 
     ??? success "Answer"
-        The approval can take minutes or days, because a human reads and approves asynchronously. Holding an HTTP connection open that long is not possible in practice (timeouts, load balancers, client disconnects). Approval changes the system topology: the first request produces the plan and returns; the human approves out-of-band; a second request resumes the run. This requires (1) durable checkpointed state so any replica can pick up the run, (2) a pause mechanism (`interrupt()`) that serializes the graph to storage rather than blocking a thread, and (3) a separate resume endpoint that delivers the human's decision. The single-function model doesn't survive crossing an HTTP boundary.
+        The approval can take minutes or days, because a human reads and approves asynchronously. Holding an HTTP connection open that long is not possible in practice (timeouts, load balancers, client disconnects). So approval splits the run across requests. The first request produces the plan and returns, the human approves later, and the run continues somewhere else. That needs (1) durable checkpointed state, so any process can pick up the run, (2) a pause mechanism (`interrupt()`) that saves the graph to storage rather than blocking a thread, (3) an endpoint that receives the human's decision, and (4) a way to run the long work outside that request. The approve request stores the decision, queues the run and returns `202`, and a worker resumes it. Running the forty-minute execution inside the approve request would tie it to one HTTP response, which is the mistake [Chapter 2](ch2-designing-a-deep-agent.md#where-the-human-comes-in) describes.
 
 *Next: [Chapter 2 · Designing a deep agent](ch2-designing-a-deep-agent.md). You have been handed this problem; work out the questions to ask before drawing any boxes.*
