@@ -1,31 +1,52 @@
 ---
-summary: "Reuse earlier results without pasting megabytes back into the context window."
+summary: "Let a follow-up reuse earlier results without pasting megabytes back into the prompt. An index the model always sees beats a lookup tool it has to remember to call."
 ---
 
 # Step 8d · Carryover and the data manifest
 
-> **Design question:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Guard the Context Window
+> **Design question:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Exhaust the Design Space, Guard the Context Window, Model the Domain, Fix Root Causes
 
-A user asks a follow-up: *"and how does that compare to last quarter?"* The agent already pulled the underlying sales two turns ago, so the answer is sitting in state. Re-querying the source would be slow, costly, and sometimes non-deterministic. But the retrieved data is **megabytes**, and pasting it back into the model's context every turn would bury the actual conversation, blow the token budget, and drown the one line that matters under a wall of stale rows. That second failure is [context poisoning](glossary.md): the window fills with low-value text and the model's attention degrades.
+Two turns ago, the agent pulled New Zealand sales by region: 412 rows. Now the user asks a follow-up:
 
-So there are two ways to lose. Re-query when you already hold the answer, and you are wasteful and non-deterministic. Paste the held data back to avoid re-querying, and you poison the window. The data manifest is how a deep agent avoids **both**.
+```text
+and how does that compare to last quarter?
+```
 
-The safe mental model is:
+The rows the agent needs for half of that answer are already in its saved state. Querying the source again is slow, costs money, and can come back with different numbers. So the agent should reuse what it holds.
 
-> Give the model an *index* of what it holds, never a *copy*. It should see the shape and age of every prior result in ~100 bytes, decide reuse-versus-refetch itself, and pull the megabytes by name only when a step truly needs them.
+The obvious way to offer reuse is a tool, `search_held_data(query)`. We compared that tool against two other designs, and it lost for a reason that is easy to miss. **A model cannot look up something it does not know it has.** When the model forgets to call the tool, it re-queries the source. The answer is still correct, the request still returns `200 OK`, and nothing records that a reuse was missed. You pay for the same data twice and never find out.
 
-This is a [context-injection](step-2-context-injection.md) mechanism (same middleware seam, same delimiter discipline) specialized for carrying prior *results* forward.
+This page builds the design that won: a short index of every result the agent holds, rebuilt into every model call. The rows stay in state. The model sees what it holds, how big each result is and how old it is, and decides whether to reuse it.
 
-## What Accumulates, And Why You Cannot Just Resend It
+Three terms, used throughout:
 
-`state["source_results"]` keeps every verbatim retrieval for the life of the thread. It is an [`operator.add`](step-4-identifiers.md) channel, so it only grows. That is by design, because assembly, citations, and follow-ups all need the raw evidence later. A single retrieval can be thousands of rows; a long thread can hold megabytes.
+- **State** is the agent's working memory for one conversation thread. It is saved to a database after every step (a **checkpoint**), so it survives between turns.
+- **Middleware** is a function that wraps each model call and can change the request before it goes out.
+- A **provenance id** is the name every retrieval gets, built from the source, the plan, the step and a hash of the sub-question: `REGIONAL:plan-chat-1-1:step-1:a3f9c2d1`. [Step 4](step-4-identifiers.md) covers it in full.
 
-Two things must both be true:
+## Three designs for carrying results forward
 
-- The model must be able to **reuse** a prior turn's answer instead of re-querying.
-- The context window must **not** carry those rows on every turn.
+`state["source_results"]` keeps every retrieval, word for word, for the life of the thread. It only grows, because the final report, its citations and later follow-ups all need the raw rows. One retrieval can be thousands of rows. A long thread holds megabytes.
 
-An index reconciles them. Here is the whole item that lives in state versus the single line the model is shown:
+The question is what the model sees of it. We compared three designs:
+
+| Design | What the model sees | What it costs |
+| --- | --- | --- |
+| Paste the held rows back | Every held row, on every model call | The rows bury the user's latest message and use up the token budget, on every step of the agent loop. |
+| A `search_held_data` tool | Nothing, until it calls the tool | An extra model round trip per lookup. When the model does not call it, it re-queries, and no log line says a reuse was missed. |
+| An index in every call | One line per held result | About 100 bytes per result on every call, and the model decides from a summary line, not from the data. |
+
+We chose the index. Its failure is visible: if the model re-queries a result that is listed in front of it, the plan shows a retrieval step where a reuse step should be, and a reviewer can see that. The tool's failure looks exactly like the tool never being needed.
+
+Keeping the bulk payload out of the context window and putting a reference in its place is called **context offloading**. LangChain's Deep Agents does it for you: when a tool result goes over 20,000 tokens, it writes the result to the agent's filesystem and leaves the file path plus the first 10 lines in the conversation. The model reads the rest with file tools if it needs to. The manifest differs in two ways. Deep Agents offloads by size, one result at a time, after the result lands. The manifest offloads every result regardless of size, and lists them all in one block, so the model can compare what it holds before it plans. ([Case study 2](case-study-2-files-across-turns.md#offloading-large-tool-results) uses the Deep Agents version as is, for oversized file reads.)
+
+Showing a short description of everything and loading the detail only when needed is called **progressive disclosure**. Deep Agents uses it for skills: the agent reads each skill's frontmatter at startup and loads the full file only when the skill is relevant. The manifest applies the same idea to data.
+
+**Principle · Exhaust the Design Space.** For a decision with no precedent, put two or three real designs side by side before you commit. The tool looked like the clean answer. Next to the other two, it was the only one whose failure leaves no trace.
+
+## One line per result
+
+Here is one item as it sits in state, next to the line the model is shown for it:
 
 ```json
 {
@@ -43,9 +64,7 @@ An index reconciles them. Here is the whole item that lives in state versus the 
 - REGIONAL:plan-chat-1-1:step-1:a3f9c2d1 | ok=True | rows=412 | retrieved 2026-09-10 | NZ sales by region, 2024
 ```
 
-The megabyte object collapses to ~100 bytes. The row *count* rides the wire; the rows themselves never do.
-
-## One Line Per Result
+The code that writes the line:
 
 ```python
 # manifest.py
@@ -60,19 +79,21 @@ def _line(result: dict[str, Any]) -> str:
     )
 ```
 
-Each line carries exactly five fields, and each earns its place:
+Each of the five fields answers a question the model has to settle before it reuses anything:
 
-| Field | Why it is on the line |
-|---|---|
-| `provenance_id` | The durable name the model uses to *reference* the result in a plan step. See [Step 4 · Identifiers that hold a run together](step-4-identifiers.md). |
-| `ok` | Whether the retrieval succeeded; a failed result is not reusable. |
-| `rows` | The *shape* of what is held, without the data. Lets the model judge whether the held answer could plausibly cover the new need. |
-| `retrieved` | The staleness signal. A follow-up asking for "current" numbers must not reuse a week-old pull. |
-| `question` (80 chars) | What that retrieval was *about*, so the model can match it to the new step. |
+| Field | The question it answers |
+| --- | --- |
+| `provenance_id` | What do I call this result when a plan step reuses it? |
+| `ok` | Did the retrieval succeed? A failed result is not reusable. |
+| `rows` | How much data is behind this line? The count is on the line. The rows are not. |
+| `retrieved` | How old is it? A follow-up that asks for current numbers must not reuse last week's pull. |
+| question, cut to 80 characters | What was this retrieval about, so it can be matched to the new step? |
 
-The 80-char preview is user-influenced text, so it is neutralized (`MANIFEST_END → [/held data]`) the same way [Step 2 · Context injection](step-2-context-injection.md#two-ways-it-goes-wrong) escapes its own closing tag. Held content must never be able to forge the boundary of the trusted block.
+The question text came from the user, so it gets one more treatment. Any copy of the block's closing tag inside it is replaced, so a question cannot end the block early and smuggle text in after it. [Step 2](step-2-context-injection.md#two-ways-it-goes-wrong) escapes its own block the same way.
 
-## Capped By Attention, Not By Tokens
+**Principle · Guard the Context Window.** Keep summaries in the working context and route bulk payloads somewhere else. The line carries the row count so the model knows the data exists. It never carries the rows.
+
+## Capped at 30 lines, newest first
 
 ```python
 # manifest.py
@@ -91,9 +112,7 @@ def build_data_manifest(source_results):
             "by provenance id\n" + "\n".join(lines))
 ```
 
-The cap is the newest 30, newest-first, not a token budget. It protects the model's *attention*: reusable candidates are overwhelmingly recent, and a wall of ancient lines would bury the ones the model wants. Older results are not dropped from state; they collapse into a single honest rollup line: *"…plus N older result(s) held in state — ask the user before assuming their content."* That line is also the designated seam where a real `search_held_data` tool would plug in if a thread ever outgrows the ambient index.
-
-Assembled, the block the model sees looks like this:
+Assembled, the block looks like this:
 
 ```text
 [held data] - results already retrieved this thread. Prefer reusing a held result
@@ -104,9 +123,17 @@ over re-querying; check `retrieved` for staleness. Reference results by provenan
 [/held data]
 ```
 
-## Ambient, Not A Tool
+The cap is a count, not a token budget. Thirty lines at about 100 bytes is roughly 3 KB, which fits in any window. The limit is attention. Most results worth reusing are recent, and a long list of old lines would push the useful ones out of focus. Results past the cap stay in state. They collapse into one rollup line that tells the model to ask the user before relying on them.
 
-The manifest is rebuilt from state and framed onto the latest genuine human message on **every** model call, through `wrap_model_call`. Like `UserContextMiddleware`, it is transient, never checkpointed, and never accumulates.
+That rollup line is the cost of the cap. In a long thread, an early result is invisible except as a count, so the model asks instead of reusing it. The rollup is also where a `search_held_data` tool would plug in if threads ever grow past what one index can show. Until then, the tool's silent failure is the worse trade.
+
+Deep Agents handles a growing context with **summarization**: when the context passes 85% of the model's input limit, it summarizes older messages and keeps the most recent 10% as they were. That is a size trigger that fires late, once, when the window is nearly full. The manifest's cap applies on every call, from the first held result. It never rewrites anything. The rollup line is the only place it compresses, and it compresses to a count.
+
+**Principle · Guard the Context Window.** Cap scope before the window fills, not after. A fixed count on every call keeps the block the same size on turn 3 and turn 40.
+
+## Rebuilt on every call, never saved
+
+The manifest is built from state and attached to the latest real user message on every model call. It is never written back into state or into the message history:
 
 ```python
 # manifest.py (abridged)
@@ -118,11 +145,15 @@ def wrap_model_call(self, request, handler):        return handler(self._inject(
 async def awrap_model_call(self, request, handler): return await handler(self._inject(request))
 ```
 
-The manifest is ambient instead of a `search_held_data` tool because *the model can only reuse what it knows it holds, and it cannot ask about what it does not know exists.* A lookup tool costs extra model turns and, worse, fails **silently**: when the model does not think to call it, it re-queries, and nothing flags the missed reuse. Making the index ambient means the option to reuse is always in view. The cost is bounded because the manifest is an index: 30 lines of ~100 bytes is cheap to carry every turn; 30 full results would not be.
+If the block were saved as a message, every turn would add another copy, and the history would carry 30 stale manifests by turn 30. Built fresh in middleware, there is only ever one, and it always matches state. The cost is that the block is rebuilt on every call. It is a pure function over a list that is already in memory, so that cost is small.
 
-## How Reuse Happens
+Deep Agents has the same mechanism under another name. Its `@dynamic_prompt` middleware builds context-aware instructions on each call from the run's context or store, instead of storing them in the conversation.
 
-Reuse is a **plan step the human can see and approve**, not a hidden runtime optimization. At plan time the orchestrator writes a step with *no* `[source:]` tag that names the held result by its provenance id:
+**Principle · Boundary Discipline.** Do the assembly at the boundary, as a pure function, and keep the inside clean. State holds the typed results. The model boundary is the only place they turn into text.
+
+## Reuse is a plan step the human can see
+
+A deep agent shows its plan to a human before it runs anything expensive ([Step 3](step-3-planning-and-human-approval.md)). Reuse goes through the same gate. When a held result covers a step, the orchestrator writes the step with no `[source:]` tag and names the result by its provenance id:
 
 ```text
 # orchestrator_prompts.py (the reuse rule)
@@ -133,26 +164,39 @@ step text (e.g. "Reuse the sales already retrieved
 (REGIONAL:plan-chat-1-1:step-1:a3f9c2d1) [group: 1 parallel]").
 ```
 
-A retrieval step has a source tag and hits the source; a reuse step has none and points at evidence already in state. Because it is in the plan card, a reviewer sees "this turn reuses step-1's data" before approving.
+A retrieval step has a source tag and hits the source. A reuse step has none and points at evidence already in state. The plan card shows both, so a reviewer sees "this turn reuses step 1's data" before approving.
 
-## The Two Boundaries That Keep Reuse Honest
+Frameworks usually put the human check on tool calls. Deep Agents' `interrupt_on` setting, for example, pauses before the tools you name. Reuse is not a tool call. It happens when the model chooses not to call one, so a tool-level check would never see it. Making reuse its own kind of plan step is what puts it in front of the human.
 
-Reuse is only safe because of two hard rules. These anti-poisoning rules stop "reuse" from quietly becoming "hallucinate from a fading memory."
+**Principle · Model the Domain.** Encode the domain in a structure instead of leaving it implicit. "Reuse" is a real kind of step, so it gets its own shape in the plan, and the plan can say it out loud.
 
-- **Prose-only reuse.** What the model holds from a past retrieval is *only the prose answer*, never the data rows, because the rows are not in context; only the pointer is. It may reuse a held answer's **text** when that text already states what the step needs. If the new question needs figures, rankings, or breakdowns the held prose does not literally contain, it must plan a fresh retrieval. It must **never** derive or estimate numbers from a held answer. The `rows=412` on the line tells the model data *exists* to be re-pulled by name; it does not put that data in the window.
-- **Staleness check.** Every line carries its `retrieved` date. The instruction is to prefer a fresh retrieval when the held data looks stale, and the rolled-up older results explicitly say *"ask the user before assuming their content."* Age is a first-class input to the reuse decision, not an afterthought.
+## Reuse the conclusion, re-fetch the numbers
 
-Together they draw the line: reuse the *conclusion* a prior turn already reached; re-fetch the *evidence* whenever the new answer would depend on numbers you are not currently holding.
+The rows are not in the window, and that only stays safe if the model does not act as if they were. Two rules hold the line.
 
-## The Reactive Sibling
+- **Reuse prose only.** The model may reuse a held answer's text when that text already says what the step needs. If the new question needs figures, rankings or breakdowns the held text does not literally contain, the model plans a fresh retrieval. It must never estimate or derive numbers from a held answer. `rows=412` tells it data exists to fetch again. It does not mean the model has seen that data.
+- **Check the age.** Every line carries its `retrieved` date, and the instruction is to prefer a fresh retrieval when the held result looks stale. The rollup line for older results says to ask the user.
 
-The reactive/quick path has the same idea under different names (a `[Carried data]` block, `carryover_reuse` rules, and an `answered_from_carried_data` flag) and the same two boundaries. One bug worth remembering: a turn framed *its own* same-turn fetch as *"[Carried data … earlier turns]"*, which is a provenance lie. The manifest filters out the current turn's own results before labeling anything as previously retrieved, so "held earlier" always means *actually* earlier.
+This rule costs something. Some follow-ups re-query data the agent already holds, because the held answer does not state the exact figure the new question needs. We pay that to keep every number in the report traceable to rows that were actually retrieved, which is the series' **grounding** rule ([Step 8](step-8-orchestrator-prompt.md#grounding-the-purely-prompt-invariant)).
+
+**Principle · Guard the Context Window.** Moving bulk out of the window only works if the model treats what it cannot see as unseen. Reuse the conclusion a prior turn reached. Re-fetch the evidence whenever the answer depends on numbers you are not holding.
+
+## The bug: this turn's data, labelled as earlier
+
+The reactive path, the one-pass mode for simple questions ([Step 8a](step-8a-reactive-mode-prompt.md)), has the same idea under different names: a `[Carried data]` block, `carryover_reuse` rules, and an `answered_from_carried_data` flag. It also shipped this bug. A turn fetched data, and the same turn then framed that fetch inside its `[Carried data … earlier turns]` block.
+
+The label said "earlier". The data was from this turn. Every rule that leans on that label, such as the staleness check, the age the answer declares and the `answered_from_carried_data` flag, then works from a false fact. Nothing errors.
+
+The fix is in the code that writes the label. The manifest filters out the current turn's own results before it labels anything as previously retrieved, so "held from earlier" always means earlier.
+
+**Principle · Fix Root Causes.** Fix the first place the system did something wrong. The label was the first wrong fact. Fixing it there corrects every rule that reads it, with no guard added to any of them.
 
 ## Guardrails
 
-- **Index, never copy.** Inject pointers plus shape and age. The moment the block contains data rows, you are back to poisoning the window.
-- **Make the option ambient.** A reuse path the model has to remember to look up is a reuse path it will silently skip. Keep the index in view every turn.
-- **Cap by attention.** Show the newest N, newest-first, and roll the rest into one honest line so old entries do not bury fresh ones.
-- **Forbid estimation from memory.** Prose answers may be reused; numbers must be re-fetched. Put the row count on the line so the model knows data exists to pull, not to invent.
-- **Carry the age.** Staleness is part of the reuse decision. Every line gets its `retrieved` date, and old rollups tell the model to ask before assuming.
-- **Escape your delimiter.** The user-influenced preview must never be able to forge the block boundary. See [Step 2 · Context injection](step-2-context-injection.md#two-ways-it-goes-wrong).
+- **Index, never copy.** Inject pointers, shape and age. Once the block contains data rows, you are back to burying the conversation.
+- **Keep the index in view.** A reuse path the model has to remember to look up is a reuse path it will skip without telling you.
+- **Cap by count, newest first.** Roll the rest into one line so old entries do not bury fresh ones.
+- **Reuse prose, re-fetch numbers.** Put the row count on the line so the model knows the data exists to fetch, not to guess.
+- **Carry the age.** Every line gets its `retrieved` date. Old rollups tell the model to ask before assuming.
+- **Escape the closing tag.** User text inside the block must never be able to end it.
+- **Label by turn, honestly.** Filter out this turn's own results before anything is called "earlier".
