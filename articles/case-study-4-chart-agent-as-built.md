@@ -136,7 +136,7 @@ Three design choices worth copying:
 
 - **Observe-only.** A score never blocks a save or changes what the user sees. Gates live in `save_chart`'s checks; scores measure. Mixing the two means a noisy score can break production.
 - **Idempotent ids.** Score id = `uuid5(trace_id, name)`, so a retried turn upserts instead of double-counting. ([Step 7a](step-7a-event-feed-and-idempotency.md) again.)
-- **Every score maps to a named failure.** "Citations lost to a relabelled row" is the bug from [Case study 2](case-study-2-files-across-turns.md#provenance-every-number-says-where-it-came-from). A score without a failure behind it is decoration.
+- **Every score maps to a named failure.** "Citations lost to a relabelled row" is the bug from [Case study 2](case-study-2-files-across-turns.md#provenance). A score without a failure behind it is decoration.
 
 Not built yet, and said so: two sampled LLM judges (reuse scope, visual quality) and any refresh score.
 

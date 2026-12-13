@@ -6,45 +6,44 @@ summary: "Keep uploaded files straight across turns: table refs, dedup under par
 
 > **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 4](primer-4-langgraph-graphs-state-and-checkpoints.md) LangGraph · [Primer 8](primer-8-storing-data.md) storing data.
 
-> **Design questions:** [What happens when two things happen at once?](ch2-designing-a-deep-agent.md#two-at-once) · [When it breaks, how do I fix it for real?](ch2-designing-a-deep-agent.md#fixing-it-for-real) · **Principles:** Make Operations Idempotent, Separate Before Serializing Shared State, Fix Root Causes
+> **Design questions:** [What happens when two things happen at once?](ch2-designing-a-deep-agent.md#two-at-once) · [When it breaks, how do I fix it for real?](ch2-designing-a-deep-agent.md#fixing-it-for-real) · **Principles:** Make Operations Idempotent, Fix Root Causes
 
-[Case study 1](case-study-1-file-uploads.md) got a file from the user's disk into named, pre-parsed parts the agent can read through tools. That is the easy half. The hard half starts on turn two, when the user says *"make the revenue one a bar chart"*, or the model reads the same slide twice in parallel, or a deep run pauses for plan approval and resumes on another worker.
+The first version of table refs restarted at `t1` on every request. On turn 2 a user asked for "the sales trend as a line". The model saw turn 1's `t1` in the conversation history and pinned it. Code bound `t1` to the table the current request had just returned, which was a different table, and drew that. Every component reported success, and the user got the wrong chart with no error.
 
-Almost every bug in this feature lived at one of those boundaries. The fixes reduce to a handful of rules, and they apply to any agent that carries evidence across turns, not only to files.
+That bug is typical of this feature. [Case study 1](case-study-1-file-uploads.md) got a file into named parts the agent reads through tools. Everything on this page happens after that, on turn two and later, when the user says *"make the revenue one a bar chart"*, or the model reads the same slide twice in parallel, or a deep run pauses for plan approval and resumes on another worker. Almost every bug lived at one of those boundaries, and the fixes apply to any agent that carries evidence across turns, not only to files.
 
-The safe mental model is:
+Four rules came out of it. Give every kind of state one home and one lifetime. De-duplicate where results merge. Give every table a handle that is unique across the thread. Let every number say where it came from. One lesson is less obvious than the rest. A row label on a card was used by another service as an access key, so renaming the label made pinned cards disappear.
 
-> Every kind of state has one home and one lifetime. **De-duplicate where results merge**, give every table a handle that is unique across the thread, and let every number say where it came from.
-
-## Multi-turn state: what lives where
+## Where multi-turn state lives
 
 | State | Where | Lifetime | Who writes |
 | --- | --- | --- | --- |
 | Original, parts, manifest | Object-store prefix | 7 days | The upload request only |
 | Bound attachment ids | `bound-ids.json` | The chat | A chat turn, by compare-and-set (5 tries, then 409) |
 | `[Files]` catalog and rules | `FileContext` | One request | Rebuilt every turn, never cached |
-| Evidence (`source_results`) | LangGraph checkpoint | Last 3 data turns (reactive); deep plan evidence is never evicted | Tools, through the reducer |
+| Evidence (`source_results`) | LangGraph checkpoint | Last 3 data turns per market (reactive); deep plan evidence is never evicted | Tools, through the reducer |
 | Stream context | Per-stream response context | One stream | Same records; the chart step reads this one |
 | Rendered charts and cards | `turn_artifacts` | Windowed by turn | Chart assembly |
 | Pictures | Request-only message | One model call | Picture-injection middleware |
 | Large tool results | Object-store offload | The chat | Filesystem middleware |
 
-Notice that evidence lives in **two** places: the checkpoint, and the live stream's context. That detail comes back in the dedup section, because a rule enforced in one and not the other is not enforced.
+Evidence lives in **two** places, the checkpoint and the live stream's context. That detail comes back in the dedup section, because a rule enforced in one and not the other is not enforced.
 
 The reducer on `source_results` is where multi-turn and dedup meet:
 
 ```python
 def reduce_source_results(existing, new):
     merged = once_per_turn(list(existing or []) + list(new or []))
-    kept = {country: set(sorted(ids)[-TURNS:]) for country, ids in reactive_turns(merged).items()}
+    # turn ids are integers, so sorted() gives turn order
+    kept = {market: set(sorted(ids)[-TURNS:]) for market, ids in reactive_turns(merged).items()}
     return [
         e for e in merged
         if plan_id_of(e) is not None                 # deep plan evidence: never evicted
-        or turn_id(e) in kept[country_key(e)]        # reactive: last N data turns per market
+        or turn_id(e) in kept[market_key(e)]        # reactive: last N data turns per market
     ]
 ```
 
-This is a custom reducer, not the `operator.add` channel from [Step 1](step-1-state-and-checkpoints.md#designing-the-schema). Plain append was fine while every result was unique. Files broke that assumption.
+This is a custom reducer, not the `operator.add` reducer from [Step 1](step-1-state-and-checkpoints.md#designing-the-schema). Plain append was fine while every result was unique. Files broke that assumption.
 
 ### Rebuild versus re-query
 
@@ -65,22 +64,15 @@ One answer often shows several charts. "Make the revenue one a bar" has to chang
 | "change the colour of sales to blue" | "I changed it to blue", with nothing changed. | "Colours are set by the app and can't be changed here." |
 | "show it as a pie" (rows can't be a pie) | "I changed it to a pie", drawn as a table. | The reply lists it as `not_applied`; the answer names the type it is shown as. |
 
-The design choice: the state already knew what was drawn. The fix was to **read it back** rather than send chat history to the chart step and hope it guessed intent from prose. This is the same idea as [Step 8d](step-8d-carryover-and-data-manifest.md)'s manifest, extended with one more column: *what the user can see.*
+The state already knew what was drawn. The fix was to **read it back** rather than send chat history to the chart step and hope it guessed intent from prose. This is the same idea as [Step 8d](step-8d-carryover-and-data-manifest.md)'s manifest, extended with one more column for what the user can see.
 
-## Table refs: `t<turn>.<n>`, and why they need the turn
+**Principle · Fix Root Causes.** The first two rows in that table were reported as chart-step bugs, and the tempting fix was a better prompt for guessing which chart the user meant. The cause was upstream. The chart step was never told what was on screen, so it had to guess. Once `turn_artifacts` recorded what was drawn and the manifest showed it to the model, both went away without any guessing about intent. The other two rows needed their own fixes, a plain refusal for colours and a `not_applied` list for types the rows cannot take.
+
+## Table refs carry the turn
 
 The model writes the answer; code draws the charts. The model needs a way to say "draw *that* table as a line", so each table a tool returns gets a short handle, a **table ref**. The answer carries `charts: [{"table_ref": "t3.1", "chart_type": "line"}]` and code binds it.
 
-The first version minted `t1`, `t2`, … per request. On turn 2, message history still held turn 1's `t1` pointer, and a new `t1` existed in the current request. The model pinned `t1` meaning the old table, and code drew the new one.
-
-```text
-Turn 1   query returns two tables  → t1, t2          (history now mentions t1)
-Turn 2   query returns one table   → t1  (again!)
-         model: "draw t1 as a line" — meaning turn 1's table
-         code:  draws turn 2's t1                     ✗ wrong chart, no error
-```
-
-`t<turn>.<n>` fixes it: turn 1's tables are `t1.1`, `t1.2`; turn 2's are `t2.1`. An id must be unique over the whole scope in which it is visible, and the model sees the whole thread.
+The first version minted `t1`, `t2`, … per request, which produced the bug at the top of this page. `t<turn>.<n>` fixes it: turn 1's tables are `t1.1`, `t1.2`; turn 2's are `t2.1`. An id must be unique over the whole scope in which it is visible, and the model sees the whole thread.
 
 Step through the same two turns, first with per-request refs and then with turn-scoped refs:
 
@@ -95,7 +87,7 @@ history: &quot;…t1 (Monthly sales)…&quot;   <span class="ok">← fine so far
     <div class="scrubber-step">
       <span class="scrubber-time">Turn 2 · old scheme</span>
       <div class="scrubber-caption">A new query returns one table. The counter restarts, so it is t1 again.</div>
-      <pre class="scrubber-item">t1 = Calls by territory   <span class="warn">← same name, different table</span></pre>
+      <pre class="scrubber-item">t1 = Orders by region   <span class="warn">← same name, different table</span></pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">Turn 2 · the pin</span>
@@ -105,7 +97,7 @@ history: &quot;…t1 (Monthly sales)…&quot;   <span class="ok">← fine so far
     <div class="scrubber-step">
       <span class="scrubber-time">Turn 2 · the bind</span>
       <div class="scrubber-caption">Code binds t1 to the current request&#x27;s t1. Every component reports success.</div>
-      <pre class="scrubber-item">draws: Calls by territory as a line   <span class="bad">✗ wrong chart, no error</span></pre>
+      <pre class="scrubber-item">draws: Orders by region as a line   <span class="bad">✗ wrong chart, no error</span></pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">Turn 1 · new scheme</span>
@@ -114,29 +106,31 @@ history: &quot;…t1 (Monthly sales)…&quot;   <span class="ok">← fine so far
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">Turn 2 · new scheme</span>
-      <div class="scrubber-caption">Turn 2&#x27;s table is t2.1. Nothing can collide, and no shared state was read to mint it.</div>
-      <pre class="scrubber-item">t2.1 = Calls by territory
+      <div class="scrubber-caption">Turn 2&#x27;s table is t2.1, so it cannot collide with anything from turn 1.</div>
+      <pre class="scrubber-item">t2.1 = Orders by region
 model: charts: [{table_ref: &quot;t1.1&quot;, chart_type: &quot;line&quot;}]
 draws: Monthly sales as a line   <span class="ok">← the chart the user meant</span></pre>
     </div>
   </div>
 </div>
 
-**Why not "highest ref in state, plus one"?** Two parallel tool calls in one model message both see the state from before either wrote, so both would mint the same ref. Window eviction would also recycle refs that still appear in message history. Putting the turn in the ref makes it unique without reading shared state. ([Step 4](step-4-identifiers.md) makes the same argument for run identifiers.)
+**Why not "highest ref in state, plus one"?** Two parallel tool calls in one model message both see the state from before either wrote, so both would mint the same ref. Window eviction would also recycle refs that still appear in message history. Putting the turn in the ref keeps refs from different turns apart for good, whatever the window evicts. ([Step 4](step-4-identifiers.md) makes the same argument for run identifiers.)
 
-**One counter for every tool.** Source queries, `run_python` output tables and file reads all share the turn's counter, in both modes. In one turn the refs run `t3.1`, `t3.2`, `t3.3` whichever tool made each table. Earlier, file tables used a separate `f` series, so a deck's chart types could only be applied as one turn-wide hint, and mixed types cancelled each other out. One series means the model never needs to know where a table came from to name it.
+**One counter for every tool.** Source queries, `run_python` output tables and file reads all share the turn's counter, in both modes. In one turn the refs run `t3.1`, `t3.2`, `t3.3` whichever tool made each table. The turn number guarantees uniqueness across turns. Within one turn the tools share a counter, and a pin to a ref that two tables carry is dropped rather than guessed (below). Earlier, file tables used a separate `f` series, so a deck's chart types could only be applied as one turn-wide hint, and mixed types cancelled each other out. One series means the model never needs to know where a table came from to name it.
 
-**Pins are dropped, not guessed.** A pin is ignored if its ref is unknown, if two tables carry the same ref, if the type is unsupported, or if the same ref is pinned twice. And the field is taught only when a file is bound: on ordinary turns the writer added pins nobody asked for in 3 of 15 replays.
+**Pins are dropped, not guessed.** A pin is ignored if its ref is unknown, if two tables carry the same ref, if the type is unsupported, or if the same ref is pinned twice. The field is taught only when a file is bound, because on ordinary turns the writer added pins nobody asked for in 3 of 15 replays.
 
-## Dedup and identity: the bug family that took longest
+## Dedup and identity
 
-Duplicates came from three places:
+Duplicates came from three places. For each one, ask the same questions you would ask of any state key ([Step 1](step-1-state-and-checkpoints.md#designing-the-schema)). Who writes it? Can two writes land in the same super-step? When two records are the same thing, which one should survive?
 
-1. The model reads the same part twice.
-2. The model saves a csv, then saves a corrected version.
-3. The model copies a file table into a `run_python` csv to compute on it.
+| Duplicate | Who writes | Same super-step? | Which survives | Identity key |
+| --- | --- | --- | --- | --- |
+| The model reads the same part twice | `read_attachment` | Yes, when the calls are in one model message | Either. Both reads return the same record, so the order inside a super-step does not matter. | `(provenance_id, turn_id)` |
+| The model saves a csv, then a corrected version | `run_python` | Not necessarily, but order still matters | The later call, as with a file on disk. Two saves of one title in the same model message have no defined order. | `(turn, csv title)` |
+| The model copies a file table into a `run_python` csv | `run_python` | Not necessarily | The file table. The copy is not drawn. | Rows equal to a file table's rows |
 
-Each needs an **identity key** and a place where the key is enforced.
+The "same super-step" column decides where the key is enforced. If two writes can arrive together, a check inside either tool cannot see the other, so the key has to live where the writes merge.
 
 ```python
 def once_per_turn(entries):
@@ -153,10 +147,59 @@ def once_per_turn(entries):
     return [e for i, e in enumerate(kept) if not is_superseded_csv(e, i, latest)]
 ```
 
-!!! warning "The core lesson: dedupe where results merge, not in the tool"
-    The first fix was a check inside the tool: "has this part already been read?" It failed for two reads in the same model message. They ran concurrently, and each saw the state from before the other wrote, so both passed the check. Only the **reducer** sees both writes. Then the same rule had to run on the **stream** path too, because the chart step reads the live stream's context, not the checkpoint. One function serves both. This is [Step 7a](step-7a-event-feed-and-idempotency.md)'s lesson in a new place: an idempotency check is only as good as the point where all the writers meet.
+??? tip "New to this? A reducer that de-duplicates"
 
-Step through the race that defeated the tool-level check:
+    A [reducer](primer-4-langgraph-graphs-state-and-checkpoints.md#state-nodes-and-edges) is the function that merges a node's update into a state key. Plain append keeps every write. A de-duplicating reducer keeps one record per key, so two identical writes from parallel calls leave one record.
+
+    === "Python"
+
+        ```python
+        def first_wins(existing, new):
+            seen = {(e["part"], e["turn"]) for e in existing}
+            merged = list(existing)
+            for e in new:
+                key = (e["part"], e["turn"])
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(e)
+            return merged
+
+        # Two parallel calls both read slide 4 on turn 3.
+        a = {"part": "slide:4", "turn": 3}
+        b = {"part": "slide:4", "turn": 3}
+
+        print(len([] + [a] + [b]))                    # plain append: 2
+        print(len(first_wins(first_wins([], [a]), [b])))  # de-duplicated: 1
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        function firstWins(existing, incoming) {
+          const seen = new Set(existing.map((e) => `${e.part}|${e.turn}`));
+          const merged = [...existing];
+          for (const e of incoming) {
+            const key = `${e.part}|${e.turn}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(e);
+            }
+          }
+          return merged;
+        }
+
+        // Two parallel calls both read slide 4 on turn 3.
+        const a = { part: "slide:4", turn: 3 };
+        const b = { part: "slide:4", turn: 3 };
+
+        console.log([...[], a, b].length);                  // plain append: 2
+        console.log(firstWins(firstWins([], [a]), [b]).length); // de-duplicated: 1
+        ```
+
+!!! warning "Dedupe where results merge, not in the tool"
+    The first fix was a check inside the tool: "has this part already been read?" It failed every time two reads came in the same model message. Both calls were tasks in one [super-step](primer-4-langgraph-graphs-state-and-checkpoints.md#super-steps), so each read the state from before the step, and both passed the check. This is not a timing race that sometimes loses. Only the **reducer** sees both writes. Then the same rule had to run on the **stream** path too, because the chart step reads the live stream's context, not the checkpoint. One function serves both.
+
+Step through the case that defeated the tool-level check:
 
 <div class="scrubber" data-scrubber markdown="0">
   <div class="scrubber-stage">
@@ -197,18 +240,20 @@ B → UPLOAD:a1b2/slide:4:chart:1:9f3e</pre>
   </div>
 </div>
 
-Two more identity rules:
+The other two keys came from bugs too.
 
-- **The last csv save wins.** Seven stale csv saves were drawn beside their corrections in one deep run. Mirror filesystem semantics: a later write with the same name replaces the earlier one.
-- **Skip csv copies of file tables, and only of file tables.** When rows equal a file table's rows (with `2` equal to `2.0`), the copy is not drawn again. Narrow the key until it matches only true copies.
+- **The last csv save wins.** Seven stale csv saves were drawn beside their corrections in one deep run. A later write with the same name now replaces the earlier one, as it would on a filesystem.
+- **Skip csv copies of file tables, and only of file tables.** When rows equal a file table's rows (with `2` equal to `2.0`), the copy is not drawn again. The key is deliberately narrow, so it matches only true copies.
+
+**Principle · Make Operations Idempotent.** A read that runs twice should leave the same state as a read that runs once. The tool cannot promise that under parallel calls, so the promise is made by the reducer, and again on the stream path, which is the other place the same records are merged.
 
 ### Chart identity is "one view", not "same columns"
 
-Chart assembly merges tables that share a column schema. That rule exists because a text-to-SQL source sometimes splits one result into per-brand tables, and the user wants one chart. Applied to a 27-slide deck, the same rule folded 13 decile slides into one chart and drew 3 charts from 14 chartable parts.
+Chart assembly merges tables that share a column schema. That rule exists because a text-to-SQL source sometimes splits one result into per-product tables, and the user wants one chart. Applied to a 27-slide deck, the same rule folded 13 slides that shared one table layout into one chart and drew 3 charts from 14 chartable parts.
 
-Now uploaded and derived tables are **own-view** sources: each part keeps its own chart, keyed by position, not by title, because two uploads can share a filename. The general rule: chart identity is *one view the author made*, not *one column schema*.
+Now uploaded and derived tables are **own-view** sources: each part keeps its own chart, keyed by position, not by title, because two uploads can share a filename. Chart identity is *one view the author made*, not *one column schema*.
 
-## Provenance: every number says where it came from
+## Provenance
 
 Every evidence record carries an id that encodes source, scope and a content hash:
 
@@ -250,7 +295,7 @@ flowchart LR
 - **Read-only.** A write-deny permission on the offload path means the model cannot "edit" evidence.
 - **Uploads are not mounted as a filesystem.** Mounting the upload prefix as a virtual directory was evaluated and rejected. Files are reached only through tools, so every read passes the chat-binding check.
 
-## Reactive versus deep: one tool set, two harnesses
+## Reactive versus deep
 
 | | Reactive ([Step 8a](step-8a-reactive-mode-prompt.md)) | Deep |
 | --- | --- | --- |
@@ -263,41 +308,41 @@ flowchart LR
 
 Two deep-mode bugs are worth retelling:
 
-- **A plan that never unlocked.** A plan stayed `locked` after its report was written, so every later turn looked planned: `run_python` was refused, the wrong exit branch ran, and no charts came out. The fix was an explicit state: `running_plan = locked and not yet reported`. [Step 8c](step-8c-plan-lifecycle.md) is about exactly this.
+- **A plan that never unlocked.** A plan stayed `locked` after its report was written, so every later turn looked planned: `run_python` was refused, the wrong exit branch ran, and no charts came out. The fix was an explicit state, `running_plan`, true only while the plan is locked and not yet reported. [Step 8c](step-8c-plan-lifecycle.md) is about exactly this.
 - **A tool no runtime could use.** The deep worker's IAM role had an implicit deny on the code sandbox, so deep mode could not run code in any environment. Smoke-test each tool under each runtime role.
 
-## Bug catalog: symptom, cause, fix, lesson
+## Bug catalog
 
 The catalog below is a selection from 35 production bugs. Each row is a lesson you can reuse.
 
 | Symptom | Cause | Fix | Lesson |
 | --- | --- | --- | --- |
 | Every table shown twice after the agent read the deck twice | A tool-level "already read?" check, bypassed by two parallel calls | Dedupe in the reducer and in the stream context with one shared function | Dedupe where results merge, on every read path |
-| 13 decile slides folded into one chart | Same-schema merging, meant for split source results, applied to file parts | Uploads are own-view sources: one chart per part, keyed by position | Chart identity is one view, not the same columns |
+| 13 same-layout slides folded into one chart | Same-schema merging, meant for split source results, applied to file parts | Uploads are own-view sources: one chart per part, keyed by position | Chart identity is one view, not the same columns |
 | A file chart shown as an ASCII paste | Reading a part never stored its grid as evidence | Named-part reads write upload evidence with tables | Every read that can be charted must enter the evidence channel |
 | Deep "reproduce each slide" gave markdown tables, no charts | The exit node wrote no charts on an unplanned turn | Run reactive assembly over this turn's file tables | Every exit path needs the same chart step |
 | A chart only the model saw | `run_python` drew with matplotlib; the picture reached the model, not the user | A csv under `out/` becomes chart rows | Users see what code draws from tables, never model-side images |
-| A source asked about "the uploaded file" | The model named the file in a source question | Prompt rule plus a code refusal in the source tools | Enforce cross-system boundaries in code, not only the prompt |
-| A PDF titled after a source sent daily data to a source with no daily grain | The file title read as a named source | A prompt rule, plus a code bounce of daily series to a source that has a day grain | When a prompt fix fails replay, enforce the rule in code |
+| A data source was asked about "the uploaded file" | The model put the file's name into a question for a governed source, which cannot see uploads | Prompt rule plus a code refusal in the source tools | Enforce cross-system boundaries in code, not only the prompt |
+| Daily figures from a PDF went to a source that has no daily data | The PDF's title matched a source's name, so the model sent the question there | A prompt rule, plus code that reroutes daily series to a source that has daily data | When a prompt fix fails replay, enforce the rule in code |
 | "Can you reproduce…?" answered "Yes, I can" plus a plan | A question read as a request for permission | A reproduce request is done this turn | Teach the action, not the capability |
 | Swapped KPIs and a hidden value after column 8 | Unlabelled charts and a silent column cut | Geometry labels; a column window that names what it leaves out | Never truncate silently. Say what you cut |
 | A turn-1 pin bound turn 2's table | Refs restarted at `t1` each request | `t<turn>.<n>` | An id must be unique over the scope where it is visible |
 | A pie read two turns ago forced pie onto a new chart | The type hint counted all held reads | Count only this turn's reads | Scope hints to the turn |
 | This turn's images lost after plan approval resumed | The ids lived only in the request | Persist them to state before the agent runs | Interrupt and resume cross requests. Persist what resume needs |
 | Earlier charts rendered under a later message | The response shipped whatever was in state | Ship only this stream's writes | Separate checkpoint state from stream output |
-| Deep crashed at about 9 model calls | The run config overrode the graph recursion limit | Raise it and align it with the model-call cap | Know every limit in the stack |
+| Deep crashed at about 9 model calls | The run config overrode the graph recursion limit | Raise it, sized from the model-call cap ([Step 8e](step-8e-code-components-and-organization.md)) | Know every limit in the stack |
 | Process abort in 1 of 3 runs | The native PDF library is not thread-safe, even across documents | One process-wide lock | Check native libraries for thread safety |
 | Hidden slides shifted page N away from slide N | The PDF export skipped hidden slides | Export hidden slides too | Keep index mappings 1:1 |
 
-## Reversals: what was built and then removed
+## Reversals
 
-Interviewers like these more than the successes, because each one shows judgment.
+Each of these was built, shipped or nearly shipped, and then taken out. They show what the replays and the costs taught that the design did not.
 
 **The file-first guard.** A middleware held every source query until the file had been read. Four review fixes followed: parallel calls slipped past it, it fought the budget, and a failed read lifted it. Then it was deleted. Replays showed the agent read the file first 20 times out of 20, and the guard couldn't tell "get me the sales data" from a question about the file. *Replay before you guard, and keep the trace as an eval case.*
 
 **Rendered slide pictures.** An office suite converted each deck to PDF so the model could see slides. It needed about 2.6 GB inside a 4 GB API task and was OOM-killed. Each failure cost about 14 seconds and fed the agent "could not be read". It was removed. Reading legend shapes and box grids from the file's own XML replaced it. *Look for the structure in the file before you reach for render-plus-vision, and keep heavy converters off the request path.*
 
-**Back-compat for decks that never existed.** A fallback for decks uploaded under the old picture path was reverted the same day: uploads weren't in production yet. *Don't write migration code for data that doesn't exist.* (That stops being true the day you ship.)
+**Back-compat for decks that never existed.** A fallback for decks uploaded under the old picture path was reverted the same day: uploads weren't in production yet. *Don't write migration code for data that doesn't exist.*
 
 **Per-tool budgets.** Replaced by one model-call cap. *Keep a budget only on expensive external calls; one loop breaker handles the rest.*
 
@@ -305,9 +350,9 @@ Interviewers like these more than the successes, because each one shows judgment
 
 **BM25 search.** Two people shipped retrieval over file chunks in parallel. Then someone argued that for files this size, showing the full text beats retrieval. The catalog now shows full part text when the file is under 40k characters. *At small scale, show everything before you build retrieval.*
 
-**The glued-figure gate.** A heuristic blocked "tables" of glued-together numbers from slide navigation, and also legitimate cells like `Bottom Up (S1'25)`. It was narrowed to grids rebuilt from layout. *Heuristics meant for reconstructed layouts shouldn't touch cells the author typed.*
+**The glued-figure gate.** A heuristic blocked "tables" of glued-together numbers from slide navigation, and also legitimate cells like `Plan (H1'25)`. It was narrowed to grids rebuilt from layout. *Heuristics meant for reconstructed layouts shouldn't touch cells the author typed.*
 
-## Rebuild blueprint for another project
+## Rebuild blueprint
 
 Build in this order. Each step ends in something you can check before the next, the same discipline as [the build-order question](ch2-designing-a-deep-agent.md#build-order) in Chapter 2.
 
@@ -327,7 +372,7 @@ Build in this order. Each step ends in something you can check before the next, 
 
 !!! check "You should now understand"
     - Why each kind of file state has its own home and lifetime
-    - Why table refs carry the turn, and why one counter must serve every tool
+    - Why table refs carry the turn, and why every tool shares one series
     - Why de-duplication belongs in the reducer and on the stream path, not in the tool
     - Why chart identity is one view rather than one column schema
     - How a provenance id encodes source, scope and hash, and why display labels can be access keys
@@ -336,6 +381,6 @@ Build in this order. Each step ends in something you can check before the next, 
     **The model emits two `read_attachment` calls for `slide:4:chart:1` in the same message (it planned the read twice). Each tool checks "is this part already in `source_results`?" before writing. How many evidence records end up in state, and where should the fix go?**
 
     ??? success "Answer"
-        Two. Both calls run concurrently against the state from before the message, so each check sees no earlier read and both write. The chart step then draws the table twice. The fix goes where the writes meet: the `source_results` reducer keys upload evidence by `(provenance_id, turn_id)` and keeps the first. Because the chart step reads the live stream's context rather than the checkpoint, the same function must run there too. A tool-level check is unsafe under parallel tool calls by construction.
+        Two. Both calls are tasks in one super-step and read the state from before it, so each check sees no earlier read and both write. The chart step then draws the table twice. The fix goes where the writes meet: the `source_results` reducer keys upload evidence by `(provenance_id, turn_id)` and keeps the first. Because the chart step reads the live stream's context rather than the checkpoint, the same function must run there too. A tool-level check cannot see writes from the same super-step.
 
-*Next: [Case study 3 · A chart agent that writes its own charts](case-study-3-chart-agent.md) — the redesign that replaced fixed chart types, pins and rebuild guards with one folder per chat and a chart subagent.*
+*Next: [Case study 3 · A chart agent that writes its own charts](case-study-3-chart-agent.md), the redesign that replaced fixed chart types, pins and rebuild guards with one folder per chat and a chart subagent.*
