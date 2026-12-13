@@ -66,7 +66,7 @@ nav:
   - Capstones:
       - capstone-1-nine-silent-failures.md
       - bridge-evaluation.md
-      - capstone-2-when-the-score-passes.md
+      - capstone-2-what-the-model-sees.md
   - Case studies:
       - case-study-1-file-uploads.md
       - case-study-2-files-across-turns.md
@@ -123,7 +123,8 @@ plugins:
         09f-carryover-and-the-data-manifest.md: step-8d-carryover-and-data-manifest.md
         09b-code-components-and-organization.md: step-8e-code-components-and-organization.md
         10-nine-silent-failures.md: capstone-1-nine-silent-failures.md
-        11-when-the-score-passes.md: capstone-2-when-the-score-passes.md
+        11-when-the-score-passes.md: capstone-2-what-the-model-sees.md
+        capstone-2-when-the-score-passes.md: capstone-2-what-the-model-sees.md
         00-glossary.md: glossary.md
 
 # Single-source the interactive lessons: publish repo-root lessons/ directly,

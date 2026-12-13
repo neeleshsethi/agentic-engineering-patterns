@@ -4,7 +4,7 @@ summary: "What an evaluation measures, and the ways a passing score can still be
 
 # Bridge · Evaluating an agent
 
-Every page so far tested the agent the way you test a web API. You call it, check that nothing threw, and check that the right rows landed in the right table. That catches infrastructure bugs. It cannot tell you whether the agent picked the right data source or answered the question the user asked. For that you need an evaluation. Capstone 2 assumes you know what one is and how one can mislead you. This page covers that much.
+Every page so far tested the agent the way you test a web API. You call it, check that nothing threw, and check that the right rows landed in the right table. That catches infrastructure bugs. It cannot tell you whether the agent picked the right data source or answered the question the user asked. For that you need an evaluation. The rest of the series assumes you know what one is and how one can mislead you. This page covers that much.
 
 The running example is the same retail analytics agent. A user asks a question about BRAND_A, the agent plans which of SOURCE_A through SOURCE_D to query, and it answers with figures from the rows it got back.
 
@@ -75,10 +75,10 @@ A small loop beats a large dataset that nobody reads. For an agent, the minimum 
 5. **Read the failures.** Open the transcripts of the cases that changed. The transcripts show why a verdict changed, and the score cannot.
 6. **Add a case for every production failure.** When a user hits a bug, turn it into a case before you fix it. If the bug comes back, that case fails.
 
-Steps 3 and 4 are the ones teams skip, and they are what Capstone 2 is about.
+Steps 3 and 4 are the ones teams skip.
 
-## What Capstone 2 builds on this
+## Where this shows up next
 
-[Capstone 2 · When the score passes and the work fails](capstone-2-when-the-score-passes.md) takes these ideas into a real system. Part 1 lists nine failures where the tool succeeded and the task did not. Part 2 grades decisions and artifacts separately, and pairs cases across two snapshots. It then builds the verdict transition table from step 4 and finds a drop in clarifying questions that turned into confident wrong answers. It also checks where the labels came from and whether the holdout set was really held out. Part 3 shows how to design an experiment when you want to claim that one specific change caused an improvement.
+[Capstone 2 · What the model sees, and what it may do](capstone-2-what-the-model-sees.md) uses one idea from this page in its section on evals: a routing score grades a decision, and a turn can route correctly and still give the user the wrong thing. [Case study 4](case-study-4-chart-agent-as-built.md#scores-code-observe-only-on-every-turn) shows the scores that replaced it, one per real failure, computed by code on every chart turn.
 
-*Next: [Capstone 2 · When the score passes and the work fails](capstone-2-when-the-score-passes.md).*
+*Next: [Capstone 2 · What the model sees, and what it may do](capstone-2-what-the-model-sees.md).*

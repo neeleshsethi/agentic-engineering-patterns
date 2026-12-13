@@ -504,4 +504,4 @@ The lesson: a sticky `LastValue` channel written only at plan time, combined wit
 
 ---
 
-**Next:** [Bridge · Evaluating an agent](bridge-evaluation.md) covers the evaluation basics Capstone 2 assumes. Capstone 2 then moves up one layer, to tool results that aren't task results and evaluations that hide a tradeoff.
+**Next:** [Bridge · Evaluating an agent](bridge-evaluation.md) covers what an evaluation measures and how a score can mislead. Capstone 2 then moves from infrastructure to design: what the model sees, and how much it may do.
