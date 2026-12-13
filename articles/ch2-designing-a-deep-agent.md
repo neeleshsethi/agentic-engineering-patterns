@@ -276,10 +276,10 @@ checkpoint resume decision -> run state queued -> queue message
 The order matters because a lost queue message can be sent again from the `queued` run state, while a lost approval cannot be rebuilt. The feed answers the same questions with two values that behave in opposite ways on replay:
 
 ```text
-Attempt 1   seq 3  taskB#0  Querying ONLINE...
-            seq 4  taskB#1  ONLINE 88 rows        <- crash before commit
-Attempt 2   seq 5  taskB#0  Querying ONLINE...    <- new seq, same idem_key: skipped
-            seq 6  taskB#1  ONLINE 88 rows        <- new seq, same idem_key: skipped
+Attempt 1   seq 3  taskB#0  Querying SOURCE_B...
+            seq 4  taskB#1  SOURCE_B 88 rows      <- crash before commit
+Attempt 2   seq 5  taskB#0  Querying SOURCE_B...  <- new seq, same idem_key: skipped
+            seq 6  taskB#1  SOURCE_B 88 rows      <- new seq, same idem_key: skipped
             seq 7  taskC#0  Report ready          <- shown
 ```
 
@@ -328,7 +328,7 @@ A user asks "and how does that compare to last quarter?", and the sales it needs
 ```text
 [held data] - results already retrieved this thread. Prefer reusing a held result
 over re-querying; check `retrieved` for staleness. Reference results by provenance id.
-- REGIONAL:plan-chat-1-1:step-1:a3f9c2d1 | ok=True | rows=412 | retrieved 2026-09-10 | NZ sales by region, 2024
+- SOURCE_A:plan-chat-1-1:step-1:a3f9c2d1 | ok=True | rows=412 | retrieved 2026-09-10 | sales by region, 2024
 ...plus 3 older result(s) held in state - ask the user before assuming their content.
 [/held data]
 ```
