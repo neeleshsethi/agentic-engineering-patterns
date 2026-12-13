@@ -4,6 +4,8 @@ summary: "What an evaluation measures, and the ways a passing score can still be
 
 # Bridge · Evaluating an agent
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools.
+
 Every page so far tested the agent the way you test a web API. You call it, check that nothing threw, and check that the right rows landed in the right table. That catches infrastructure bugs. It cannot tell you whether the agent picked the right data source or answered the question the user asked. For that you need an evaluation. The rest of the series assumes you know what one is and how one can mislead you. This page covers that much.
 
 The running example is the same retail analytics agent. A user asks a question about BRAND_A, the agent plans which of SOURCE_A through SOURCE_D to query, and it answers with figures from the rows it got back.

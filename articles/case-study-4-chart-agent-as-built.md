@@ -4,6 +4,8 @@ summary: "What shipped after the chart-agent design: model routing, content-addr
 
 # Case study 4 · The chart agent, as built
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 8](primer-8-storing-data.md) storing data.
+
 > **Design questions:** [When it breaks, how do I fix it for real?](ch2-designing-a-deep-agent.md#fixing-it-for-real) · [Where are the boundaries, and who may write what?](ch2-designing-a-deep-agent.md#boundaries) · **Principles:** Prove It Works, Explain the Number, Make Operations Idempotent
 
 [Case study 3](case-study-3-chart-agent.md) was the design as it was argued: reviewed by three models, but not yet built. This page is the same system after about a dozen pull requests merged and it ran on a development environment. Read the two side by side. Most of the design survived. The places where the build came out different are the useful part, because they are the things a design document can't tell you.

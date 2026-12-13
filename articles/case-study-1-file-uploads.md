@@ -4,6 +4,8 @@ summary: "Let a user upload a file and have the agent answer, chart and cite fro
 
 # Case study 1 · Letting an agent read an uploaded file
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 6](primer-6-http-browsers-and-streaming.md) HTTP and streaming · [Primer 8](primer-8-storing-data.md) storing data.
+
 > **Design questions:** [What are the nouns?](ch2-designing-a-deep-agent.md#nouns-and-states) · [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Model the Domain, Boundary Discipline, Guard the Context Window
 
 The capstones looked at one system after it was built. This case study builds a feature from a blank whiteboard: **let a user upload a file, and have the agent answer questions about it, reproduce its charts and tables, and cite the page a number came from.** It is the same commercial-analytics agent as the rest of the series. The agent already talks to governed data sources (text-to-SQL agents over a warehouse, and a third-party market-data panel). Now it also has to read whatever a user drops into the chat: a 30-slide deck, a workbook with formulas, a scanned PDF.

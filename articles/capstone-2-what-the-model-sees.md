@@ -4,6 +4,8 @@ summary: "Four architecture mistakes from one analytics agent, and the small thi
 
 # Capstone 2 · What the model sees, and what it may do
 
+> **Read first if new to you:** [Primer 3](primer-3-model-calls-tools-and-the-agent-loop.md) model calls and tools · [Primer 8](primer-8-storing-data.md) storing data.
+
 A user is three turns into a chat with an analytics agent. Turn 1 pulled monthly sales by account, 10,000 rows, and drew a bar chart. Turn 2 pulled call volume, 5,000 rows, and drew another. On turn 3 the user types:
 
 ```text
