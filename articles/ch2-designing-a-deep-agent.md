@@ -321,7 +321,7 @@ A user asks "and how does that compare to last quarter?", and the sales it needs
 
 **What it broke.** One retrieval can be thousands of rows, and a long thread holds megabytes. Pasting them back buries the conversation, uses up the token budget and drowns the one line that matters. Reuse can also turn into invention, when the model works out new figures from a fading memory of old ones.
 
-**The decision.** Show the model an index, never a copy. A middleware rebuilds a `[held data]` block on every model call. Each result gets one line of about 100 bytes, the newest 30 first, with one rollup line for the rest. Reuse is a plan step the human can see, and it may reuse prose but never numbers. A lookup tool for held results was the other candidate, and it lost on one point: when the model does not think to call it, nothing records the missed reuse.
+**The decision.** Show the model an index, never a copy. A middleware rebuilds a `[held data]` block on every model call. Each result gets one line of about 100 characters, the newest 30 first, with one rollup line for the rest. Reuse is a plan step the human can see, and it may reuse prose but never numbers. A lookup tool for held results was the other candidate. We chose against it because the model only calls a lookup when it suspects something is held, and it has no reason to suspect results it has never been shown.
 
 **Guard the Context Window.** Keep summaries in the working context and route bulk payloads somewhere else. The rows stay in `state["source_results"]`, and the model sees this:
 

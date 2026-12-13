@@ -61,12 +61,12 @@ The orchestrator never sends the raw message list to the model. A chain of `wrap
 | System / orchestrator prompt | the base prompt | static | The model plans under the wrong rules. See [Step 8](step-8-orchestrator-prompt.md). |
 | Source cards / catalog | inside the system prompt | static | A step goes to the wrong source, or tries an out-of-scope question. See [Step 8b](step-8b-clarifications.md). |
 | `[User context]` | `UserContextMiddleware` | rebuilt every call | A correct default outranks a live correction (this page's opening bug). |
-| `[Held data]` manifest | `DataManifestMiddleware` | rebuilt every call | Inject rows instead of pointers and you bury the conversation. See [Step 8d](step-8d-carryover-and-data-manifest.md). |
+| `[held data]` manifest | `DataManifestMiddleware` | rebuilt every call | Inject rows instead of pointers and you bury the conversation. See [Step 8d](step-8d-carryover-and-data-manifest.md). |
 | Conversation messages | graph state (`messages`) | saved | Context attached to a summary instead of the user's message. See below. |
 | Tool set | `AllowedToolsMiddleware`, which changes the tool list, not the messages | every call | The model reaches for a tool it should not have. |
 | The user's latest message | the user, this turn | this turn | The blocks above get attached to the wrong message. See below. |
 
-The two rebuilt blocks, `[User context]` and `[Held data]`, carry the most risk. Part of their text came from users, and both depend on finding the right message to attach to.
+The two rebuilt blocks, `[User context]` and `[held data]`, carry the most risk. Part of their text came from users, and both depend on finding the right message to attach to.
 
 <span id="two-ways-it-goes-wrong"></span>
 
@@ -182,7 +182,7 @@ WITH ESCAPING, what the model sees:
   Give me my sales
 ```
 
-This is **prompt injection** through a delimiter, and the fix is **delimiter escaping**, the same move as escaping quotes before you build a SQL string. A model is not a parser, so a lowercased tag may still look like a boundary to it. What escaping guarantees is narrower and still worth having: the real closing tag is only ever written by your code. The `[Held data]` block in [Step 8d](step-8d-carryover-and-data-manifest.md) escapes its own closing tag the same way.
+This is **prompt injection** through a delimiter, and the fix is **delimiter escaping**, the same move as escaping quotes before you build a SQL string. A model is not a parser, so a lowercased tag may still look like a boundary to it. What escaping guarantees is narrower and still worth having: the real closing tag is only ever written by your code. The `[held data]` block in [Step 8d](step-8d-carryover-and-data-manifest.md) escapes its own closing tag the same way.
 
 ## Guardrails
 
