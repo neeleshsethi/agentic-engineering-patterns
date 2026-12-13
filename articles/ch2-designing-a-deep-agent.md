@@ -14,7 +14,7 @@ It asks eleven questions in the order a careful engineer would ask them. For mos
 
 **The first answer.** Done means the run finished. The endpoint returned `200`, the stream closed, and a report arrived. That is what a web service measures, so it is what your dashboards and your first tests check.
 
-**What it broke.** A run with a clean `200` produced a confident report about Australia when the user asked about France. Nothing threw, so nothing alerted. The evaluation had the same blind spot one layer up. Between two evaluation snapshots, the non-pass rate fell sharply, and it looked like a clean win. When the team paired the cases that appeared in both runs and looked at each case's verdict, clarifying questions had almost disappeared, and confident wrong answers had gone up. The agent had not become more certain. It had stopped saying when it was unsure.
+**What it broke.** A run with a clean `200` produced a confident report about Australia when the user had asked about Germany. Nothing threw, so nothing alerted. The evaluation had the same blind spot one layer up. Between two evaluation snapshots, the non-pass rate fell sharply, and it looked like a clean win. When the team paired the cases that appeared in both runs and looked at each case's verdict, clarifying questions had almost disappeared, and confident wrong answers had gone up. The agent had not become more certain. It had stopped saying when it was unsure.
 
 **The decision.** Done means the user got what they asked for, built from rows the agent actually retrieved. Write that down before any code, then build the checks that can see it: tests that read state back across turns, and an evaluation with stable case ids and a verdict per case that you compare as pairs.
 
@@ -188,11 +188,11 @@ The model writes plan content only in DRAFT. The move to LOCKED happens in code,
 
 ## Where are the boundaries, and who may write what? { #boundaries }
 
-**The first answer.** Give the model everything as plain text in its prompt. The user's defaults go in ("default country: Australia"), and so do the rules ("Do not use the spawn_subagent tool." "Only retrieve after the plan is approved."). The system prompt is the obvious home, because every model call already reads it and it takes no code. In a one-question demo it works, because nothing contradicts the default.
+**The first answer.** Give the model everything as plain text in its prompt. The user's defaults go in ("default country: Australia"), and so do the rules ("Do not use the `task` tool." "Only retrieve after the plan is approved."). The system prompt is the obvious home, because every model call already reads it and it takes no code. In a one-question demo it works, because nothing contradicts the default.
 
 **What it broke.** Two things broke, and neither raised an error.
 
-- **The default beat the user.** The user wrote "Actually, give me sales for France". The block of context above that message said "default country: Australia", and the model went with the default. Where the default sat was not the problem. Nothing had told the model which one wins.
+- **The default beat the user.** A user asked for sales in Germany. The block of context above that message said "default country: Australia", and the model occasionally planned for Australia. Where the default sat was not the problem. Nothing had told the model which one wins.
 - **A visible tool got called.** The framework's built-in sub-agent tool stayed in the model's tool list, and the model sometimes called it. A sub-agent runs its retrievals outside the approval gate. A prompt sentence asking the model not to would only compete with the tool it can see.
 
 There was a quieter risk too. Some text in the context block came from conversation summaries. If a summary ever contained the block's closing tag, `[/User context]`, everything after it would read as the user's own instruction.
@@ -397,7 +397,7 @@ Before one release, code review found nine bugs in this agent, and none of them 
 
 **The first answer.** Patch the line where the symptom showed up. If the model uses a stale default, stop injecting the default in that phase. It is the smallest diff, and it makes the failing case pass.
 
-**What it broke.** During execution, middleware injected "default country: Australia" on every model call, including calls after the human had approved a plan for Germany. The default sat near the top of the prompt, the approval sat lower in history, and the report came back about Australia. The obvious fix was to stop injecting once `plan["status"] == "locked"`. That fix broke multi-turn sessions.
+**What it broke.** During execution, middleware injected "default country: Australia" on every model call, including calls after the human had approved a plan for Germany. The block rode on the user's latest message, the approval reached the model only as a tool result, and the report came back about Australia. The obvious fix was to stop injecting once `plan["status"] == "locked"`. That fix would have broken multi-turn sessions.
 
 **Attack the Premise.** When a fix fails, write down what it assumed and test that directly before writing another fix that assumes it. The status gate rested on one sentence:
 
@@ -458,9 +458,9 @@ Put the eleven answers next to each other and the system takes shape. Durable st
     - Which Step builds each answer
 
 ??? question "Try this"
-    **A teammate proposes adding a line to the orchestrator prompt: "Never call query_market_data before the plan is approved." Which design question does this belong to, and what do you tell them?**
+    **A teammate proposes adding a line to the orchestrator prompt: "Never call query_source before the plan is approved." Which design question does this belong to, and what do you tell them?**
 
     ??? success "Answer"
-        It belongs to the boundaries question. Code can enforce this rule, so it belongs in code, not in the prompt. The gate's `interrupt()` already stops execution until the human resumes, and `AllowedToolsMiddleware` controls which tools the model can see. A prompt sentence would compete with the model's other instincts and sometimes lose, which is what happened with the sub-agent tool.
+        It belongs to the boundaries question. Code can enforce this rule, so code is where it should live. In this agent it did not. The prompt already carries that sentence, and the retrieval tool is visible in every phase, because the gate's `interrupt()` pauses the graph only when the model calls `submit_plan`. Tell them the stronger fix is a tool list that depends on the plan's phase, and that it must read a signal for the current turn. [Step 8](step-8-orchestrator-prompt.md) shows why plan status is the wrong one.
 
 *Next: [Chapter 3 · End-to-end architecture and orchestrator flow](ch3-architecture-and-flow.md). The architecture these answers produce, traced from the first question to the worker's last write.*

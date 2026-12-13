@@ -106,9 +106,9 @@ When your code looks for "the newest item of type X", list everyone who can inse
 
 ## A correct default can still beat the user
 
-Attaching to the right message does not settle which part of it wins. A user typed "Actually, give me sales for France." The block above it said "default country: Australia", and the model answered about Australia. The default was right. It still won.
+Attaching to the right message does not settle which part of it wins. A user whose block said "default country: Australia" asked for sales in Germany, and the model occasionally planned for Australia. The default was right for questions that name no country. It still won over one that did.
 
-Placement does not fix this, because no position in the prompt tells the model which source outranks which. The fix is a priority rule in the prompt: an entity the user names in the current message beats any default in the context block. [Step 8](step-8-orchestrator-prompt.md#the-priority-stack) shows the rule. Most rules in this agent moved from the prompt into code. This one could not, because deciding what "Actually, France" overrides is a reading of language, and that is the model's job.
+Placement does not fix this, because no position in the prompt tells the model which source outranks which. The fix is a priority rule in the prompt: an entity the user names in the current message beats any default in the context block. [Step 8](step-8-orchestrator-prompt.md#the-priority-stack) shows the rule. Most rules in this agent moved from the prompt into code. This one could not, because deciding which entity in a sentence overrides a default is a reading of language, and that is the model's job.
 
 A second version showed up during execution, after a human had approved a plan for Germany. [Capstone 1](capstone-1-nine-silent-failures.md#1-injected-context-kept-overriding-a-decision-the-user-already-made) tells it, and [Chapter 2](ch2-designing-a-deep-agent.md#fixing-it-for-real) shows why turning the injection off once a plan is locked was the wrong fix.
 
@@ -207,6 +207,6 @@ This is **prompt injection** through a delimiter, and the fix is **delimiter esc
     **A user says "Actually, use France," but their account default is Australia. The context middleware still injects "default country: Australia" above the user's message. What should the system guarantee, and where should that guarantee live?**
 
     ??? success "Answer"
-        The system should guarantee that entities named in the user's current message beat defaults from injected context. The model is the component resolving the text, so part of that guarantee is prompt wording: a priority rule with an example. The rest is engineering around it: label the injected block clearly, never save the rendered block, test the final composed prompt, and tell the model in the block's own label that a locked plan's entities also beat the defaults. Turning the injection off once a plan is locked looks simpler, but it broke multi-turn sessions, because a new question on the same thread still sees the old locked plan.
+        The system should guarantee that entities named in the user's current message beat defaults from injected context. The model is the component resolving the text, so part of that guarantee is prompt wording: a priority rule with an example. The rest is engineering around it: label the injected block clearly, never save the rendered block, test the final composed prompt, and tell the model in the block's own label that a locked plan's entities also beat the defaults. Turning the injection off once a plan is locked looks simpler, but it would have broken multi-turn sessions, because a new question on the same thread still sees the old locked plan.
 
 *Next: [Step 3 · Planning and human approval](step-3-planning-and-human-approval.md). The agent now has state and context, so the next job is to produce a plan a human can inspect, and pause before expensive work begins.*
