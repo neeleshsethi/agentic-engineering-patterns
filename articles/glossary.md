@@ -166,13 +166,13 @@ The `[Held data]` block that middleware adds to each model call: one short line 
 Working out what a vague question refers to (turning "give me my sales" into a specific country, brand, and time period) before deciding anything else.
 
 ### run_id { #run_id }
-One execution *attempt* of a thread's work. A [thread](#thread-thread_id) can be run more than once (an initial enqueue, a retry after a crash, a queue redelivery), and each attempt gets a fresh **run_id**, so logs and run-state records can tell the attempts apart. Contrast `thread_id`, which stays constant across all of them. See [Step 4 · Identifiers that hold a run together](step-4-identifiers.md).
+One approved enqueue of a thread's work. The API creates the **run_id** and puts it in the queue message, so an SQS redelivery of that message carries the same id, and the run-state record counts deliveries in `receive_count`. A [thread](#thread-thread_id) has many runs over its life. Contrast `thread_id`, which stays constant across all of them. See [Step 4 · Identifiers that hold a run together](step-4-identifiers.md).
 
 ### Ordinal id { #ordinal-id }
 The stable position of a step within an approved plan: step 1, step 2, step 3. Unlike [seq](#sequence-number-seq), which orders the live event stream and takes new values on replay, a step's ordinal is fixed once the plan is [locked](step-3-planning-and-human-approval.md), so a report can refer to "the result of step 2" and mean the same thing on every replay. See [Step 4 · Identifiers that hold a run together](step-4-identifiers.md).
 
 ### Provenance id { #provenance-id }
-A pointer from a fact back to the tool result that produced it: which `query_source` call a given figure in the report came from. It makes [grounding](#grounding) *auditable*: every number carries the id of its retrieval, so a reviewer, or code, can confirm no figure was invented. See [Step 4 · Identifiers that hold a run together](step-4-identifiers.md).
+A pointer from a fact back to the tool result that produced it: which `query_source` call a given figure in the report came from. It makes [grounding](#grounding) checkable. Code can confirm every citation points at a real retrieval in the current plan, and a reviewer can check the number against what that retrieval returned. See [Step 4 · Identifiers that hold a run together](step-4-identifiers.md).
 
 ### owner_id { #owner_id }
 Who proposed a plan and owns a thread. Checked on resume so one user cannot approve or resume another user's run. It is an authorization identity, not an ordering or dedup one.

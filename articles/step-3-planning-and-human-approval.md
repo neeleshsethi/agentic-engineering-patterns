@@ -134,7 +134,7 @@ It follows that all code before `interrupt()` must be a pure, deterministic func
     === "Python"
 
         ```python
-        import hashlib, uuid
+        import uuid
 
         # Impure: a new id on every call, so every resume builds a "different" plan
         def make_plan_id_impure(thread_id):
@@ -142,13 +142,13 @@ It follows that all code before `interrupt()` must be a pure, deterministic func
 
         # Pure: same thread and cycle in, same id out
         def make_plan_id(thread_id: str, cycle: int) -> str:
-            return hashlib.sha256(f"{thread_id}:{cycle}".encode()).hexdigest()[:16]
+            return f"plan-{thread_id}-{cycle}"
         ```
 
     === "JavaScript"
 
         ```javascript
-        import { createHash, randomUUID } from "node:crypto";
+        import { randomUUID } from "node:crypto";
 
         // Impure: a new id on every call, so every resume builds a "different" plan
         function makePlanIdImpure(threadId) {
@@ -157,7 +157,7 @@ It follows that all code before `interrupt()` must be a pure, deterministic func
 
         // Pure: same thread and cycle in, same id out
         function makePlanId(threadId, cycle) {
-          return createHash("sha256").update(`${threadId}:${cycle}`).digest("hex").slice(0, 16);
+          return `plan-${threadId}-${cycle}`;
         }
         ```
 

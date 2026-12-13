@@ -1,165 +1,169 @@
 ---
-summary: "Name the run, plan, pause, attempt, event, lock tenure, and fact provenance correctly."
+summary: "Name the run, plan, pause, attempt, event, lock tenure and fact. Each id has to say what makes it change, and a re-run of the code that builds it must not count."
 ---
 
 # Step 4 · Identifiers that hold a run together
 
 > **Design question:** [What are the nouns and states?](ch2-designing-a-deep-agent.md#nouns-and-states) · **Principles:** Model the Domain, Make Operations Idempotent
 
-A worker crashes mid-run. A second worker picks the run up from its [checkpoint](glossary.md#checkpoint) and re-emits the events the first one already produced. The user's report ends up with two copies of every section. `200 OK`, no error, duplicated content: a [silent failure](glossary.md#transport-success-vs-semantic-success).
+A worker crashed partway through a run, and its replacement resumed from the last [checkpoint](glossary.md#checkpoint). Some progress lines appeared twice in the user's activity feed. The reader dropped repeats by the line's sequence number, `seq`, and the replacement worker gave the replayed lines new sequence numbers ([Step 7a](step-7a-event-feed-and-idempotency.md) tells it in full).
 
-The cause is almost always the same: the code deduplicated events by their **[sequence number](glossary.md#sequence-number-seq)**, and on replay the sequence numbers came out different, so the reader thought the replayed events were new. The fix starts with seeing that a single run answers to *half a dozen different names*, each with a different job, and that using the wrong name for a job is its own class of bug.
+`seq` is a fine counter. It was the wrong kind of id for the job. It is new every time a line is written, and the reader needed an id that is the same every time the *same* line is written, including when replayed code writes it again.
 
-This chapter is the map of those names. Everything after it in the series uses them; getting them straight here means the later articles read as "of course."
+The same choice comes up for every id in a run, and the trap is always the same. LangGraph resumes by running code again, so "new for each pause" or "new for each event" has to mean new when the pause or the event changes, not new whenever the line that builds the id runs. The approval card's `interrupt_id` in [Step 3](step-3-planning-and-human-approval.md) is a second example. Built with `uuid4()` inside the paused node, it would come out different on resume, because the node runs again from the top. Built as `f"{plan_id}:{modification_count}"`, it is the same on every re-run and new for every revision of the plan.
 
-> All of these terms live in the [Glossary](glossary.md) too. This article is where they connect.
+> All of these terms live in the [Glossary](glossary.md) too. This page is where they connect.
 
-```mermaid
-sequenceDiagram
-    participant T  as Thread (thread_id = T1)
-    participant W1 as Worker 1 (run_id = R1)
-    participant W2 as Worker 2 (run_id = R2)
-    participant S  as Event sink / reader
+??? tip "New to this? Random ids versus derived ids"
 
-    Note over T: thread_id = T1 — stable for the life of the conversation
+    A **random id** (a UUID) is different every time the line that makes it runs. A **derived id** is built from facts that already exist, such as a plan id and a revision number, so it comes out the same whenever those facts are the same. If code can run twice for one event, a random id gives that one event two names. A derived id gives it one. A derived id is only as stable as its inputs, so the current time, a model's output and Python's built-in `hash()` of a string (which changes between processes) do not belong in one.
 
-    T->>W1: start attempt
-    W1->>S: emit event (idempotency_key = T1·step2·write1, seq = 2)
-    W1-->>T: 💥 crash
+    === "Python"
 
-    T->>W2: resume from checkpoint (new run_id = R2, same thread_id)
-    W2->>S: re-emit event (idempotency_key = T1·step2·write1, seq = 3)
+        ```python
+        import uuid
 
-    Note over S: idempotency_key already seen → drop duplicate ✓
-    Note over S: seq is new (3), so keying on seq would show the line twice ✗
-```
+        def build_pause_random(plan_id, revision):
+            return str(uuid.uuid4())
 
-## The four questions to ask of any identifier
+        def build_pause_derived(plan_id, revision):
+            return f"{plan_id}:{revision}"
 
-For every id in the system, four questions settle what it is for:
+        shown = build_pause_random("plan-T1-2", 0)
+        rerun = build_pause_random("plan-T1-2", 0)     # same pause, code ran again
+        print(shown == rerun)                          # False: one pause, two ids
 
-1. **What does it identify?** A conversation? One attempt? A plan revision? A fact?
-2. **What is its lifetime and scope?** Does it live for one request, one run, or forever?
-3. **Is it stable across replay?** When a node re-runs from a checkpoint, does this id come back *identical*, or does it take a new value?
-4. **What invariant does it guard?** What breaks if it is wrong?
+        shown = build_pause_derived("plan-T1-2", 0)
+        rerun = build_pause_derived("plan-T1-2", 0)
+        print(shown == rerun)                          # True: same pause, same id
+        print(build_pause_derived("plan-T1-2", 1))     # plan-T1-2:1, a real new revision
+        ```
 
-Question 3 catches people, and this chapter is organized around it: **some ids must be identical on replay, and some must change on replay, and confusing the two is the duplicate-report bug above.**
+    === "JavaScript"
 
-## Follow one run: where each name appears
+        ```javascript
+        // Save as an .mjs file (or set "type": "module") so the import works.
+        import { randomUUID } from "node:crypto";
 
-Before the categories, walk a single question end to end. Each identifier is *minted* at one hop and *checked* or *reused* at later ones. That hand-off is why the names are separate.
+        const buildPauseRandom = (planId, revision) => randomUUID();
+        const buildPauseDerived = (planId, revision) => `${planId}:${revision}`;
+
+        let shown = buildPauseRandom("plan-T1-2", 0);
+        let rerun = buildPauseRandom("plan-T1-2", 0);  // same pause, code ran again
+        console.log(shown === rerun);                  // false: one pause, two ids
+
+        shown = buildPauseDerived("plan-T1-2", 0);
+        rerun = buildPauseDerived("plan-T1-2", 0);
+        console.log(shown === rerun);                  // true: same pause, same id
+        console.log(buildPauseDerived("plan-T1-2", 1)); // plan-T1-2:1, a real new revision
+        ```
+
+## Four questions for any identifier
+
+1. **What does it name?** A conversation, an attempt, a plan revision, a fact?
+2. **How long does it live?** One request, one run, the whole thread?
+3. **What event gives it a new value?** A new question, a new revision, a new attempt, a new lock tenure? And does a replay of the code that builds it count as that event?
+4. **What breaks if it is wrong?**
+
+An id that names a thing (the thread, the plan, a step, a fact, a logical event) must come back identical when code replays. An id that names an attempt (a run, a lock tenure, a stream position) is new for each attempt. The duplicate progress lines came from using an attempt-style counter, `seq`, as the identity of an event.
+
+## Follow one run
+
+Each identifier is created at one point in a run and checked or reused at later ones.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant B as Browser
     participant A as API
-    participant G as Gate (interrupt)
+    participant G as Plan gate (interrupt)
     participant Q as SQS
     participant W as Worker
     participant S as Sources
-    participant R as Feed reader
+    participant F as Feed table
+    participant R as Feed reader (in the API)
 
     B->>A: ask (thread_id = T1)
-    Note over A: cycle = 2 → plan_id = plan-T1-2<br/>deep_run_id minted (this turn)
-    A->>G: submit_plan → interrupt()
-    Note over G: interrupt_id minted (this revision)<br/>step ordinals step-1 … step-N fixed
+    Note over A: cycle = 2, plan_id = plan-T1-2<br/>deep_run_id created for this turn
+    A->>G: submit_plan, then interrupt()
+    Note over G: interrupt_id = plan-T1-2:0<br/>step ids step-1 … step-N drafted
     G-->>B: plan card (owner_id = U)
     B->>A: Approve (plan_id, interrupt_id)
-    Note over A: check owner_id · interrupt_id (stale?) · plan_id (bind)
+    Note over A: check plan_id, interrupt_id and owner_id<br/>step ids fixed at approval
     A->>Q: enqueue {thread_id, run_id = R1}
     Q->>W: deliver (run_id = R1)
-    Note over W: claim_token minted (lock tenure)
+    Note over W: claim_token created (lock tenure)
     W->>S: retrieve step-1
-    Note over S: provenance_id =<br/>cortex:plan-T1-2:step-1:a1b2c3d4
-    W->>R: write feed line (idem_key = task#n, seq)
-    Note over W: report → cycle_stamp = {plan_id, sorted provenance_ids}
-    W-->>B: report over SSE ([n] via retrieval_ordinal)
+    Note over S: provenance_id =<br/>SOURCE_A:plan-T1-2:step-1:a1b2c3d4
+    W->>F: write feed line (idem_key = task#n, seq)
+    R->>F: poll new lines
+    Note over W: report, cycle_stamp = {plan_id, sorted provenance_ids}
+    R-->>B: feed and report over SSE
 ```
 
-Read the table top to bottom as one run's life; the sections after it are the deep dives.
-
-| Hop in the run | Identifier in play | Minted or checked | Stable on replay? | What it buys you here |
+| Point in the run | Identifier | What gives it a new value | Same on replay? | What it guards |
 |---|---|---|---|---|
-| User opens a chat | `thread_id` | external, given | stable forever | Names the conversation; also the FIFO group key for one-worker-per-thread. |
-| A new question arrives | `cycle` | bumped (+1) by the gate | stable once set | The question number within the thread. It is the ingredient that makes `plan_id` deterministic. |
-| Model proposes a plan | `plan_id = plan-{thread_id}-{cycle}` · `deep_run_id` | both minted | `plan_id` stable · `deep_run_id` new per turn | `plan_id` is the approvable contract; `deep_run_id` stamps *this turn* so a stale plan is not re-persisted. |
-| Plan is written | step `ordinal` (`step-1` … `step-N`) | assigned, fixed at lock | stable | "The result of step 2" means the same thing on every replay and in every citation. |
-| Graph pauses at the gate | `interrupt_id` | minted | new per pause | Identifies the exact plan revision on screen — the stale-tab guard. |
-| User clicks Approve | `owner_id` · `interrupt_id` · `plan_id` | all checked | — | Authorization, staleness, and plan-binding, in that order. |
-| API enqueues to SQS | `run_id` | minted | new per attempt | Distinguishes this execution attempt from a later redelivery. |
-| Worker claims the run | `claim_token` | minted | new per tenure | Fences the lock so a zombie worker cannot renew or delete it. |
-| Each retrieval fires | `provenance_id = {source}:{plan_id}:{step_id}:{hash(sub_q)}` | minted | stable (deterministic) | Binds every fact to its retrieval; an identical retry reuses the id, so dedup is free. Note it *embeds* `plan_id` and the step ordinal. |
-| Each feed line is written | `idem_key = {task_id}#{n}` · `seq` | minted | `idem_key` stable · `seq` new | `idem_key` lets the reader drop replayed lines; `seq` only orders them and is the cursor. |
-| Exit writes the report | `cycle_stamp = {plan_id, sorted provenance_ids}` · `retrieval_ordinal` | minted | stable | The stamp blocks a duplicate report on redelivery; `retrieval_ordinal` maps each `[n]` citation back to its retrieval. |
-| The whole way through | `trace_id` | minted once | — | Ties every log and span together for debugging. Never touches correctness. |
+| User opens a chat | `thread_id` | Nothing; given from outside | Yes | Names the conversation. Also the FIFO group key, so the queue hands one thread's messages to one worker at a time, until a message outlives its visibility timeout. |
+| A new question arrives | `cycle` | The gate adds one for a genuinely new question | Yes | The question number within the thread. It makes `plan_id` derivable. |
+| Model proposes a plan | `plan_id = plan-{thread_id}-{cycle}` | A new cycle | Yes | The plan the human approves. |
+| Model proposes a plan | `deep_run_id` | A new turn | No, by design. Created by the API and passed in, so a resume in a later turn sees the later value | Records which turn made a plan, so a later turn does not save it again ([Step 3](step-3-planning-and-human-approval.md)). |
+| Plan is written | step id (`step-1` … `step-N`) | Fixed when the plan is approved | Yes | "The result of step 2" means the same thing on every replay and in every citation. |
+| Graph pauses at the gate | `interrupt_id = {plan_id}:{modification_count}` | A new revision of the plan | Yes | The stale-tab check. |
+| API enqueues to SQS | `run_id` | A new approved enqueue | Created outside the graph. A redelivered message carries the same `run_id` | Keys the run-state record. Redeliveries of the same run are counted by `receive_count`. |
+| Worker claims the run | `claim_token` | A new acquisition of the lock | New per acquisition, created outside the graph | Fences the lock so a worker that lost it cannot renew or delete it. |
+| Each retrieval runs | `provenance_id = {source}:{plan_id}:{step_id}:{sha1(sub_question)[:8]}` | A different plan, step or sub-question | Yes | Ties every cited fact to the retrieval request behind it. An identical retry reuses the id. |
+| Each feed line is written | `idem_key = {task_id}#{n}` | A different node run or line position | Yes, if `n` counts only lines whose number is the same on replay | Lets the reader drop replayed lines. |
+| Each feed line is written | `seq` | Every write | No | Orders lines and acts as the reader's cursor. Never used as identity. |
+| Exit writes the report | `cycle_stamp = {plan_id, sorted provenance_ids}` | A different evidence set | Yes | Stops a redelivery from writing the same report twice. |
+| The whole way through | `trace_id` | Nothing; seeded from `thread_id` | Yes | Ties the proposal, refine and approve requests into one trace. Never affects correctness. |
 
-Two patterns fall out of reading it this way. First, **identity flows downstream**: `plan_id` is minted at proposal and then reappears inside `provenance_id` and `cycle_stamp`. The plan's name is a substring of the evidence's name and the report's name, which lets the exit path ask "does this evidence belong to this plan?" with a string compare. Second, **the stable-versus-new split alternates by purpose**: naming a *thing* (thread, plan, step, fact) is stable; naming an *attempt* at doing something (run, pause, lock tenure, stream position) is new. The rest of the chapter is those two patterns, one category at a time.
+Two patterns show up in the table. First, the plan's id is part of the evidence's id and the report's id. That lets the exit path ask "does this evidence belong to this plan?" with a string compare, which the next section uses. Second, the ids that name a thing come back the same on replay, and the ids that name an attempt are created outside the graph, in the API or the worker, where replay never runs them again.
 
-## Identity of the run: `thread_id` and `run_id`
+Three of these ids sound alike. `run_id` names one approved enqueue, `deep_run_id` names one turn, and `trace_id` names the whole thread's trace for debugging.
 
-- **[`thread_id`](glossary.md#thread-thread_id)** names one conversation, one logical timeline. It is stable forever. It is also the FIFO group key that makes ["one worker per thread"](step-7-queue-and-worker-execution.md) a property of the queue.
-- **[`run_id`](glossary.md#run_id)** names one *attempt* to execute that thread's work. A thread can be run several times (an enqueue, a retry after a crash, a redelivery), and each attempt gets a fresh `run_id`.
+**Principle · Model the Domain.** Give each concept its own name, with its own rule for when it changes. A thread, an attempt, a plan revision and a fact are different things, and one universal id cannot answer all four questions for all of them.
 
-The relationship is one-to-many: one `thread_id`, many `run_id`s over its life. Logs keyed only on `thread_id` cannot tell a retry from the original; logs keyed on `run_id` can.
+## The thread and the attempt
 
-## Identity of the plan: `plan_id`, `interrupt_id`, and the step ordinal
+- **[`thread_id`](glossary.md#thread-thread_id)** names one conversation. It never changes. It is also the FIFO group key on the queue ([Step 7](step-7-queue-and-worker-execution.md)).
+- **[`run_id`](glossary.md#run_id)** names one approved enqueue of that thread's work. The API creates it and puts it in the queue message, so an SQS redelivery of the same message carries the same `run_id`, and the run-state record counts deliveries in `receive_count`.
 
-These three describe *what the human approved* and *which version of it*:
+One thread has many runs over its life. Logs keyed only on `thread_id` cannot tell one run from the next. Logs keyed on `run_id` can, and adding `receive_count` tells one delivery of a run from another.
 
-- **[`plan_id`](glossary.md#plan-plan_id-interrupt_id)** identifies the logical plan. It is **derived deterministically from the thread**, so re-running `submit_plan` on every resume rebuilds the *identical* id. A random id or a timestamp here would fork a new plan on every replay and break resume. (This is why the plan is a [projection](glossary.md#projection), covered in [Step 3 · Planning and human approval](step-3-planning-and-human-approval.md).)
-- **[`interrupt_id`](glossary.md#plan-plan_id-interrupt_id)** is minted fresh on every pause, so it identifies *the exact revision the user was looking at*. When two browser tabs both try to approve, the one holding a stale `interrupt_id` is rejected. This is the stale-tab check `plan_id` cannot provide by itself when the logical plan id stays stable across refinements.
-- **[Ordinal id](glossary.md#ordinal-id)** is the stable position of a step *within* a locked plan — step 1, step 2, step 3. Once the plan is locked the ordinal is fixed, so "the result of step 2" means the same thing on every replay, in every report.
+## The plan, its revisions and its steps
 
-Even within the plan, stability splits: `plan_id` and the step ordinal are **stable**; `interrupt_id` is **minted per pause**.
+- **[`plan_id`](glossary.md#plan-plan_id-interrupt_id)** names the logical plan. It is derived from the thread and the cycle, so re-running `submit_plan` on resume rebuilds the identical id. A random id or a timestamp would give the same plan a new name on every replay, and resume would no longer find it. ([Step 3](step-3-planning-and-human-approval.md) covers why the plan is rebuilt from state rather than stored as an object.)
+- **[`interrupt_id`](glossary.md#plan-plan_id-interrupt_id)** names one revision of the plan as shown to the user. It changes when the user refines the plan, which `plan_id` does not, so it is the stale-tab guard.
+- **Step id** (an [ordinal id](glossary.md#ordinal-id)) is a step's position within an approved plan, `step-1`, `step-2` and so on. It is fixed at approval, so "the result of step 2" means the same thing on every replay and in every report.
 
-## Identity for safe replay: idempotency key versus `seq`
+## Ownership and the lock
 
-The opening bug comes from confusing these two.
+- **[`owner_id`](glossary.md#owner_id)** is the user who proposed the plan. It is checked before an approval is accepted, so one user cannot approve another user's run.
+- **[`claim_token`](glossary.md#token)** names one acquisition of the run's lock, not the worker. It is created each time a worker claims the run, and every write to the claim is conditioned on the stored token still matching. A worker that lost the claim can neither renew nor delete it. [Step 6](step-6-distributed-locks.md) builds this.
 
-- The **[idempotency key](glossary.md#idempotency-key)** answers "is this the same *logical* event I already saw?" Because it is built from *where in the execution* the event occurred, a replayed event carries the same key, and the reader drops the duplicate.
-- The **[sequence number](glossary.md#sequence-number-seq)** (`seq`) answers "what order do these go in, and where is my cursor?" It takes new values on replay, which is fine for ordering and fatal if you use it for identity.
+## Facts and their provenance
 
-> **Derive identity from execution *position*, never from the ordering counter.** Build the idempotency key from `seq` and you have written the duplicate-report bug. [Step 7a · The event feed and idempotency](step-7a-event-feed-and-idempotency.md) shows how the key is derived and how the reader uses it.
+A **[provenance id](glossary.md#provenance-id)** points from a fact back to the retrieval that produced it. Every number in the report carries the id of its retrieval. Code can check that every citation points at a real retrieval in this plan. Checking that the number matches what that retrieval returned is still a reviewer's job ([grounding](glossary.md#grounding)).
 
-## Identity for ownership and locking: `owner_id` and `claim_token`
+A deep run needs this more than a one-shot agent does. A one-shot agent can treat the tool results in memory as the answer. In a deep run:
 
-- **[`owner_id`](glossary.md#owner_id)** is *who*: the user who proposed the plan. It is checked on resume so one user cannot approve or resume another user's run. An authorization identity.
-- **[`claim_token`](glossary.md#token)** is *this acquisition of the lock*. It is minted fresh each time a worker claims the run, and it identifies **the tenure, not the worker**. Every write to the claim is guarded by "only if the stored token still equals mine," so a worker that lost the claim can neither renew nor delete it. This is the fencing mechanism in [Step 6 · Distributed locks](step-6-distributed-locks.md).
+- SQS can redeliver the same work, and the report writer must recognize the same evidence set.
+- `source_results` keeps results from every turn, so "all results in state" is not "results for this question".
+- Parallel retrievals can finish in the same step, and retries need deterministic deduplication.
+- Citations, cards, charts and the activity log all need to point at the exact retrieval behind a fact.
 
-`claim_token` is another **changes-on-replay** id: a new acquisition is a new tenure, deliberately.
-
-## Identity for truth and audit: `provenance id` and `trace_id`
-
-The last pair is about trusting the output, not running it:
-
-- **[Provenance id](glossary.md#provenance-id)** is a pointer from a *fact* back to the tool result that produced it: which `query_source` call a given figure in the report came from. It turns [grounding](glossary.md#grounding) from a promise into something *auditable*: every number carries the id of its retrieval, so a reviewer, or code, can confirm no figure was invented. In a regulated domain this is the difference between a quality issue and a compliance one.
-- **[`trace_id`](glossary.md#trace_id)** ties every log line, span, and model call for one request together for the humans debugging later. Nothing in the run's *correctness* depends on it; it is pure observability.
-
-### Why deep runs need provenance
-
-Deep runs need provenance because their evidence is async, resumable, parallel, and reused across turns. A synchronous one-shot agent can treat "the list of tool results in memory" as the answer. A deep agent cannot:
-
-- SQS can redeliver the same work; the report writer must recognize the same evidence set.
-- `source_results` accumulates across turns; "all results in state" is not the same as "results for this question."
-- Parallel retrievals can finish in one graph step; retries need deterministic deduplication.
-- Citations, cards, charts, and activity logs all need to point to the exact retrieval that produced a fact.
-
-### The deterministic provenance id
-
-The production provenance id was deliberately deterministic:
+The id is derived, not random:
 
 ```python
-provenance_id = "{source}:{plan_id}:{step_id}:{sha1(sub_question)[:8]}"
-# e.g. cortex:plan-thread-123-2:step-1:a1b2c3d4
+provenance_id = f"{source}:{plan_id}:{step_id}:{hashlib.sha1(sub_question.encode()).hexdigest()[:8]}"
+# e.g. SOURCE_A:plan-thread-123-2:step-1:a1b2c3d4
 ```
 
-An identical retry intentionally gets the same id. A changed clarification answer changes the sub-question hash, so the new retrieval gets a new id. Because the `plan_id` is embedded, the system can filter current-cycle evidence by rebuilding the id for the current plan and comparing strings, without relying on timestamps.
-
-That filter keeps accumulating state usable:
+An identical retry gets the same id, so the id names the retrieval request, not one result. A failed attempt and its successful retry share it, and whatever stores results by this id needs a rule for which one counts, such as keeping the latest successful result. A changed clarification answer changes the sub-question, so the new retrieval gets a new id. Because `plan_id` is inside the id, the report path can pick out this plan's evidence by rebuilding the id for the current plan and comparing strings:
 
 ```python
 def current_cycle_results(plan, source_results):
+    # build_provenance_id is the f-string above, as a function
     plan_id = plan["plan_id"]
     return [
         result
@@ -173,70 +177,59 @@ def current_cycle_results(plan, source_results):
     ]
 ```
 
-The state can keep old evidence around for follow-ups, but the report path still has a deterministic answer to "which retrievals belong to this locked plan?" No timestamps, no "last N results," no destructive cleanup.
+State can keep old evidence for follow-ups, and the report path still has an exact answer to "which retrievals belong to this approved plan?" It needs no timestamps, no "last N results" and no cleanup that deletes evidence.
 
-### The three ordinals
+A sub-question worded differently gets a different hash, so the id cannot tell that two retrievals asked the same thing in different words. [Step 8d](step-8d-carryover-and-data-manifest.md) runs into this when it tries to spot a repeated query.
 
-Three ordinal values sit next to provenance, and conflating them is a bug:
+Citations, cards and charts are joined to their retrieval by `provenance_id`, never by position. A position such as a card's place in the display list is a counter, and one retrieval can produce several cards, so a join by position can land on a neighboring retrieval's card.
 
-| Ordinal | 1-based index of | Scope | Purpose |
-|---|---|---|---|
-| `retrieval_ordinal` | The retrieval a citation marker like `[3]` points at | Per report | Maps inline citation markers back to `source_results`. |
-| `source_ordinal` | The retrieval that produced a card or table | Per cycle | Join key on cards and tables so citations attach to the right retrieval. |
-| `card["ordinal"]` | A card in the global display list | Per render | Display only. It is not a citation join key. |
+### The evidence set behind a report
 
-The trap is that one retrieval can fan out into multiple cards. Display order and retrieval order then diverge, so joining citations to cards by display ordinal can attach a neighboring retrieval's card.
-
-### Evidence-set identity: `cycle_stamp`
-
-Finally, a deep report needs an evidence-set identity, not just an id per retrieval:
+A report needs an identity for its whole evidence set, not just one per retrieval:
 
 ```python
 cycle_stamp = {
-    "plan_id": plan.plan_id,
-    "provenance_ids": sorted({r.provenance_id for r in results}),
+    "plan_id": plan["plan_id"],
+    "provenance_ids": sorted({r["provenance_id"] for r in results}),
 }
 ```
 
-`reported_cycle` stores the stamp of the last delivered report; if an SQS redelivery reaches the exit path with the same stamp, report generation is a no-op. The comparison is whole-dict equality: same plan, same sorted set of provenance ids. On that idempotent branch the exit path should avoid even cosmetic writes such as a fresh chat label, because byte-identical retry behavior is the goal.
+`reported_cycle` stores the stamp of the last delivered report. If an SQS redelivery reaches the exit path with the same stamp, the exit writes nothing, not even a cosmetic change such as a fresh chat label. The comparison is whole-dict equality, so it means the same plan and the same set of evidence.
 
-`chart_cycle` plays the same role for chart anchors. Chart specs are useful only for the evidence set they were built against; anchoring a new report against a stale catalog is another way to produce a correct-looking wrong answer. Comparing the same `cycle_stamp` before anchoring keeps chart references attached to same-cycle evidence.
-
-This is why `cycle` and `cycle_stamp` are different ideas:
-
-| Value | What it names | Why it exists |
+| Value | Names | Exists to |
 |---|---|---|
-| `cycle` | The question number within a thread | Feeds deterministic `plan_id` creation. |
-| `plan_id` | The approved research contract for that cycle | Filters current-cycle evidence and binds approval. |
-| `cycle_stamp` | The exact delivered evidence set | Blocks duplicate reports and stale chart anchors. |
+| `cycle` | The question number within a thread | Derive `plan_id` |
+| `plan_id` | The approved plan for that cycle | Pick out this plan's evidence and bind the approval |
+| `cycle_stamp` | The exact evidence set a report was built from | Block duplicate reports on redelivery |
+
+**Principle · Make Operations Idempotent.** Ask "what if this runs twice?" An id derived from what the work is, rather than from when it ran or a random draw, gives the same answer both times, so a repeat can recognize itself and do nothing.
 
 ## The whole map on one axis
 
-Sorted by the replay question, the whole map fits in one table:
-
-| Stable across replay (identity) | New on replay (ordering / tenure) |
+| Same on replay: names a thing | New per attempt: names a try |
 |---|---|
-| `thread_id` — the conversation | `run_id` — the attempt |
-| `plan_id` — the plan | `interrupt_id` — the pause |
-| step **ordinal** — position in the plan | `seq` — stream order + cursor |
-| **idempotency key** — the logical write | `claim_token` — the lock tenure |
-| `owner_id`, `provenance id`, `trace_id` | |
+| `thread_id`, the conversation | `run_id`, one approved enqueue |
+| `cycle` and `plan_id`, the question and its plan | `deep_run_id`, one turn |
+| `interrupt_id`, the plan revision | `claim_token`, the lock tenure |
+| step id, the position in the plan | `seq`, the stream position |
+| idempotency key, the logical event | |
+| `owner_id`, provenance id, `cycle_stamp`, `trace_id` | |
 
-When you reach for an id, ask which column it belongs in. If you need to recognize "the same thing" after a crash, it must come from the left column, and it must be derived from position, never from a counter.
+When you add an id, decide which column it belongs in, and then check where it is created. A left-column id created inside code that replays must be derived from facts that replay unchanged. A right-column id should be created outside the replayed code, or it changes when nothing new has happened.
 
 ---
 
 !!! check "You should now understand"
-    - Why a production run needs several identifiers, not one universal id
-    - Which identifiers must stay stable across replay
-    - Which identifiers must be new for each attempt, pause, or lock tenure
-    - Why sequence numbers are good cursors but bad deduplication identities
-    - Why provenance ids are part of correctness, not just observability
+    - Why a run needs several identifiers, not one universal id
+    - Why "new for each pause" has to mean new for each revision, not new each time the code runs
+    - Which ids must come back the same on replay, and which must be new per attempt
+    - Why sequence numbers are good cursors but bad identities
+    - How embedding `plan_id` in provenance ids lets the report path pick out this plan's evidence with a string compare
 
 ??? question "Try this"
-    **A worker crashes after emitting two progress events. The replacement worker replays the same node and emits those same logical events again. Which value should the reader use to drop duplicates: `seq` or idempotency key? Why?**
+    **You add a `report_id` so the browser can link to a finished report. A teammate creates it with `uuid4()` in the exit node, just before the report is saved. A worker crashes after saving the report but before the exit node's checkpoint is written, and a new worker replays the exit node. What happens, and how should `report_id` be built?**
 
     ??? success "Answer"
-        Use the idempotency key. It is derived from execution position, so the replayed logical event gets the same key and can be deduplicated. `seq` is only the stream order and cursor. It can take new values on replay, so using it as identity turns replay into duplicate output.
+        The replayed exit node creates a second `uuid4()` and saves the report again under the new id, so one evidence set now has two reports, and any link the browser already received points at the first. The `reported_cycle` check does not help here, because it lives in state, and the checkpoint that would have recorded it was never written. A report names a thing, the report for one evidence set, so derive its id from the `cycle_stamp` (for example a SHA-1 of `json.dumps(cycle_stamp, sort_keys=True)`) and save it with a conditional put that only succeeds if no item with that id exists. The replay then builds the same id and its save is refused. `reported_cycle` still covers a redelivery that arrives after the checkpoint was written.
 
-*Next: [Step 5 · Streaming and background work](step-5-streaming-and-background-work.md) — now that the run's names are clear, make progress visible to the browser without letting the browser own completion.*
+*Next: [Step 5 · Streaming and background work](step-5-streaming-and-background-work.md).*
