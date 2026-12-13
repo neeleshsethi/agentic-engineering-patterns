@@ -28,10 +28,10 @@ A "first-in, first-out" message queue. Messages are delivered in order. The vari
 When a worker picks up a queue message, the queue hides it from other workers for a set time. If the worker finishes and deletes the message, it is gone. If the worker dies and the timeout lapses, the queue makes the message visible again and another worker gets it. This is the mechanism that redelivers work after a crash.
 
 ### DLQ (dead-letter queue)
-A separate queue where a message lands after it has failed too many times ("poison pill"). Instead of retrying forever, the system parks it here and raises an alarm so a human can look. In this design it is the *only* thing that pages a person.
+A separate queue where a message lands after it has failed too many times ("poison pill"). Instead of retrying forever, the system parks it here and raises an alarm so a human can look. In this design a depth alarm on it pages an operator. See [Step 7](step-7-queue-and-worker-execution.md#a-message-that-keeps-failing).
 
 ### TTL (time-to-live)
-An expiry timestamp on a database row. A background sweeper deletes rows past their TTL, eventually. It is janitorial cleanup, not a precise timer. Deletion can lag by hours, so correctness must never depend on it.
+An expiry timestamp on a database row. A background sweeper deletes rows past their TTL, eventually. It is cleanup, and AWS says deletion typically happens within a few days of the timestamp. Until then the expired row still shows up in reads and still blocks a write that requires an empty slot, so correctness must never depend on it.
 
 ---
 
@@ -41,7 +41,7 @@ An expiry timestamp on a database row. A background sweeper deletes rows past th
 A database write that only succeeds if a condition is true at the moment of writing. The check and the write happen together, atomically, with no gap for a second writer to sneak in. It is the most important primitive in the series, because it picks one winner out of a race.
 
 ### `attribute_not_exists(PK)`
-The condition "only write this if there is no item with this primary key yet." In plain English: *"only if this slot is empty."* For a lock it means "acquire only if nobody holds it." See [Step 6 · Distributed locks](step-6-distributed-locks.md).
+The condition "only write this if no item exists at this exact address," meaning this partition key and sort key together. Read it as *"only if this slot is empty."* For a lock it means "acquire only if nobody holds it." See [Step 6 · Distributed locks](step-6-distributed-locks.md).
 
 ### ConditionExpression
 The DynamoDB parameter that carries a conditional write's condition. When the condition is false, DynamoDB rejects the write with a `ConditionalCheckFailedException`, which your code treats as the normal "someone else got there first" signal, not an error.
@@ -54,7 +54,7 @@ Partition key and sort key: the two parts of a DynamoDB item's address. `PK` gro
 ## Locking terms
 
 ### Lock
-A rule enforced through data: "only one process may act on X at a time." Here a lock is not a language primitive; it is a row in a database that every replica can see.
+A rule enforced through data: "only one process may act on X at a time." Here a lock is a row in a database that every replica can see.
 
 ### Claim
 This series' word for a lock used to guard a resumable run. Before running, a request writes a small marker (the claim) that says "I am running this thread; hands off." If the marker already exists and is still live, another request got there first. Same idea as a lock, named for what it does.
@@ -66,7 +66,7 @@ The claim's expiry. A claim is deliberately short-lived so that if its holder cr
 A fresh random string minted each time a claim is acquired. It identifies *this specific tenure*, not the worker. Every write to the claim is guarded by "only if the stored token still equals mine," so a process that lost the claim can neither renew nor delete it. Think of a hotel key card: reprogramming the door for a new guest silently invalidates the old card.
 
 ### Fencing / write fence { #fencing }
-A backstop for when even a lock check races. Every real data write is made conditional on a slot only the rightful owner can fill. A stale process ("zombie") collides on its very next write, so the corruption attempt is itself the detection. See [Step 6 · Distributed locks](step-6-distributed-locks.md#the-write-fence-when-even-the-lock-check-races).
+A backstop for when even a lock check races. Every real data write is made conditional on a slot only the rightful owner can fill. A stale process ("zombie") that writes into a slot the new owner already filled is refused, so the write that would have done damage is the one that detects it. It does not catch everything: a zombie that writes the next slot before the new owner does gets through, and Step 6 explains why that gap stays small. See [Step 6 · Distributed locks](step-6-distributed-locks.md#the-write-fence-when-even-the-lock-check-races).
 
 ### Zombie
 A worker that froze (a long pause, a network partition) without dying, lost its claim to a replacement, then woke up still believing it owns the thread. The write fence exists to catch it.
@@ -154,7 +154,7 @@ A plain counter that gives the event feed a total order and doubles as the reade
 A periodic "I am still alive" signal. Here it is tied to progress (each checkpoint write) rather than a wall-clock timer, so a process that is alive-but-stuck stops beating and gets reclaimed. See [Step 7 · Queue and worker execution](step-7-queue-and-worker-execution.md#heartbeat-on-progress-not-on-a-clock).
 
 ### Grounding
-The rule that the final answer may only use facts from tool results, never the model's own memory. In a regulated domain a fabricated figure that looks real is a compliance problem, so grounding is enforced by the prompt (code cannot tell where a number came from). See [Step 8 · Orchestrator prompt](step-8-orchestrator-prompt.md#grounding-the-purely-prompt-invariant).
+The rule that the final answer may only use facts from tool results, never the model's own memory. A made-up figure that looks real is worse than no answer. In the deep agent's written report grounding is a prompt rule, because code there cannot trace a number in free text back to the tool call it came from ([Step 8 · Orchestrator prompt](step-8-orchestrator-prompt.md#grounding-the-purely-prompt-invariant)). The chart agent checks part of it in code, with a score that ties each number in the answer to rows it retrieved ([Case study 4](case-study-4-chart-agent-as-built.md#scores)).
 
 ### Carryover
 Reusing on a follow-up turn something an earlier turn already produced: its resolved entities, or its retrieval results in `source_results`. The safe form gives the model a pointer it can choose to reuse, never a pasted copy, and reuse appears as a visible plan step. See [Step 8d · Carryover and the data manifest](step-8d-carryover-and-data-manifest.md).
@@ -182,11 +182,4 @@ The observability correlation id that ties every log line, span, and model call 
 
 ---
 
-## The one distinction the whole series turns on
-
-### Transport success vs semantic success
-**Transport success** means the HTTP request finished and nothing threw (`200 OK`). **Semantic success** means the right context, state, lock, plan, and persistence rules all held. A silent failure is any case where the first is true and the second is not. Every article is about one way those two can drift apart.
-
----
-
-*Missing a term? It belongs here — tell your teacher (the agent) and it will be added.*
+*Missing a term? Open an issue on the repository.*
