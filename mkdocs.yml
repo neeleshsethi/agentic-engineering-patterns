@@ -44,6 +44,17 @@ theme:
 
 nav:
   - Home: index.md
+  - Before you start:
+      - before-you-start.md
+      - primer-1-javascript-for-python-programmers.md
+      - primer-2-the-python-this-series-uses.md
+      - primer-3-model-calls-tools-and-the-agent-loop.md
+      - primer-4-langgraph-graphs-state-and-checkpoints.md
+      - primer-5-async-python.md
+      - primer-6-http-browsers-and-streaming.md
+      - primer-7-processes-replicas-and-races.md
+      - primer-8-storing-data.md
+      - primer-9-queues-workers-and-retries.md
   - Start here:
       - ch1-problem-and-plan.md
       - ch2-designing-a-deep-agent.md
