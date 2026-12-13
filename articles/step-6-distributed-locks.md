@@ -1,10 +1,16 @@
 ---
-summary: "Make exactly one process own a run, even under double clicks, crashes, and retries."
+summary: "Our lock release deleted whatever claim was in the slot, including a newer request's. Every write to a lock, release included, has to prove it still owns it."
 ---
 
 # Step 6 · Distributed locks
 
-> **Design question:** [What happens when two things happen at once?](ch2-designing-a-deep-agent.md#two-at-once) · **Principles:** Separate Before Serializing Shared State, Make Operations Idempotent
+Our resume claim expired after 30 minutes. When a run finished, it deleted the claim with a plain `delete_item`. That looks like tidy cleanup. It was a bug.
+
+A run that took longer than 30 minutes had lost its claim without knowing it. A second request had taken the slot and written its own claim. Then the first run finished and deleted the claim it found, which was now the second request's. The lock that existed to stop two runs on one conversation had just let a third one in. Nothing logged it.
+
+The fix was one condition on the delete. The lesson is wider: **acquire, renew and release are all writes, and each one has to prove it still owns the lock.** This page builds the lock that way.
+
+> **Design question:** [What happens when two things happen at once?](ch2-designing-a-deep-agent.md#two-at-once) · **Principles:** Separate Before Serializing Shared State, Make Operations Idempotent, Fix Root Causes
 
 !!! note "Before you read"
     This page builds on three ideas. Skim the linked section first if any is hazy.
@@ -13,7 +19,7 @@ summary: "Make exactly one process own a run, even under double clicks, crashes,
     - **The double-approve race.** Two requests trying to resume the same paused thread. Introduced in [Step 3](step-3-planning-and-human-approval.md).
     - **Idempotency key versus `seq`.** A key that comes out the same when a step is replayed, and a counter that does not. Introduced in [Step 4](step-4-identifiers.md#identity-for-safe-replay-idempotency-key-versus-seq). The write fence below depends on it.
 
-## The problem: two clicks, one plan, two runs
+## Why the lock exists: two clicks, one plan, two runs
 
 A user opens an approved research plan in two browser tabs and clicks **Approve** in both. Or clicks once, the page is slow, and they click again. Two requests now arrive to run the same plan.
 
@@ -21,7 +27,7 @@ Nothing in the plain design stops them. Both requests start the graph, the plan 
 
 We need one rule: **only one request may run a given conversation at a time.** Everyone else must be turned away. That rule is a *lock*.
 
-> **[Lock](glossary.md#lock)** — a rule enforced through data: "only one process may act on X at a time." **[Claim](glossary.md#claim)** — this series' word for a lock that guards a resumable run: a small marker a request writes before running that says *"I'm running this thread. Hands off."*
+A **lock** is a rule enforced through data: "only one process may act on X at a time." A **claim** is this series' word for a lock that guards a resumable run: a small marker a request writes before running that says *"I'm running this thread. Hands off."*
 
 ## Why an in-process lock is not enough
 
@@ -33,7 +39,20 @@ Browser tab A  ->  API replica 1  ┐
 Browser tab B  ->  API replica 2  ┘
 ```
 
-A Python `threading.Lock` lives inside one replica's memory and is invisible to the other. The lock has to live somewhere every replica can see: a database. We use one DynamoDB item.
+A Python `threading.Lock` lives inside one replica's memory and is invisible to the other. The lock has to live somewhere every replica can see. There are four usual ways to get one writer per thread:
+
+| Option | What it costs |
+| --- | --- |
+| `threading.Lock` in the API process | Nothing, and it does not work. Other replicas cannot see it. |
+| Redis `SET key value NX PX ttl` | A new piece of infrastructure to run. The expiry alone does not stop a paused holder from writing after it lost the lock. |
+| A conditional item in the database you already use | One write per acquire, renew and release. Your code has to handle expiry and ownership, which is the rest of this page. |
+| Don't share at all: one FIFO queue group per thread | The queue hands a thread's messages to one worker at a time. It does not cover the API's Approve click, which happens before anything is queued. If a run outlives the message's visibility timeout, the queue can hand the same message to a second worker. |
+
+This system uses the third option for the Approve click, and the fourth backed by the third on the worker side. The lock is one DynamoDB item.
+
+LangGraph's Agent Server makes the same decision a per-run setting called `multitask_strategy`. When a new run arrives on a thread that already has one in progress, `reject` refuses it, `enqueue` (the default) runs it after the current one, `interrupt` stops the current run and starts from its last checkpoint, and `rollback` cancels the current run and undoes its progress. The Approve path on this page is `reject`: the second click gets a 409.
+
+**Principle · Separate Before Serializing Shared State.** First ask whether two actors need the same object. Two approve clicks on one plan do, so serializing them is a real invariant, and the lock is the structure that serializes them.
 
 ## `attribute_not_exists` in plain English
 
@@ -63,7 +82,7 @@ Why is there an `expires_at` at all? Because of a dilemma:
 - **If the claim never expires**, a request that crashes while holding it wedges the conversation *forever*. Every later request finds a live claim and backs off, until a human manually deletes a database row.
 - **If the claim expires quickly**, a healthy request whose real work runs longer than the expiry loses the claim mid-run.
 
-The way out is renewal. Keep the expiry short (minutes) and have the *living* holder keep pushing it forward while it works. This sliding expiry is the claim's [**lease**](glossary.md#lease).
+The way out is renewal. Keep the expiry short (minutes) and have the *living* holder keep pushing it forward while it works. This sliding expiry is the claim's [**lease**](glossary.md#lease). Leases are the standard answer to "what if the holder dies?" in distributed systems. They trade a hung conversation for a bounded wait.
 
 The natural place to renew is wherever the work already proves it is both alive and making progress. In a checkpointing graph, that is each [checkpoint](glossary.md#checkpoint) write, not a wall-clock timer. (A timer keeps renewing a process that is alive but stuck; a progress-tied renewal only extends a run that is advancing.)
 
@@ -126,6 +145,8 @@ Watch one full takeover play out. Each state is one real DynamoDB item; step thr
 
 The last frame is the danger the token defends against: a frozen holder has no idea it was replaced, because expiry is silent. A process in that state is a [**zombie**](glossary.md#zombie).
 
+The standard name for the defence is a **fencing token**, from Martin Kleppmann's 2016 essay "How to do distributed locking". In his version the lock service hands out a number that grows with every grant, and the storage rejects any write carrying an older number. Our claim token is random, not increasing, so it can only guard writes to the claim item itself. Guarding the data needs the next section.
+
 ## The write fence: when even the lock check races
 
 A lock check at the top of a critical section is a *check-then-act* gap: a holder can lose the claim in the window between checking it and writing. So the last line of defense is the **data write itself**, not the lock.
@@ -165,6 +186,10 @@ Three ideas make this hold:
 - **"Mine" is decided by content, not identity.** Branch 1 compares an [idempotency key](glossary.md#idempotency-key) (a value derived from *execution position*, identical on replay), not a worker id. Equal key means the logical write already exists; who physically wrote it is irrelevant. (This is why the key must not be built from the sequence number, which changes on replay; see [Step 7a · The event feed and idempotency](step-7a-event-feed-and-idempotency.md).)
 - **The lock read is lazy.** Healthy workers never poll the claim. It is read only on the rare collision path, so the common case pays nothing.
 
+The event's `seq` slot is the increasing number Kleppmann's fencing token calls for. The storage itself refuses a write into a slot that is already taken, so a zombie that holds an old count collides without anyone telling it.
+
+**Principle · Make Operations Idempotent.** Ask "what if this runs twice?" Branch 1 answers it: a write that already landed is treated as done, decided by its content, so a retry converges on the same log.
+
 ## Release must prove ownership
 
 The same lesson returns at cleanup. Releasing the claim is a *token-guarded* delete:
@@ -177,7 +202,11 @@ table.delete_item(
 )
 ```
 
-Without the guard, a slow request that already lost its lease would, on teardown, delete the *next* holder's claim, reopening the double-run window the lock exists to close. "Release a lock" and "release *your* lock" are different operations.
+Without the guard, a slow request that already lost its lease would, on teardown, delete the *next* holder's claim, reopening the double-run window the lock exists to close. That is the bug this page opened with. "Release a lock" and "release *your* lock" are different operations.
+
+The fix had a second half. A release whose condition fails is now logged at info level. It is not an error, because a run that outlived its lease is expected now and then. Before the fix, the same event left no trace at all.
+
+**Principle · Fix Root Causes.** The symptom was a double run. The first wrong decision was an unconditional delete, so the fix went there, not into a check at the start of the run. The info log is the cheap signal that would have shown the bug on day one.
 
 ## Why acquire and release stay atomic
 
@@ -222,7 +251,7 @@ delete claim only if:
 
 The release does not read the row, decide in Python, and then delete later. The ownership check and delete are one operation. If another worker reclaimed the expired lock between those moments, the stored token has changed, so the old holder's delete fails instead of deleting the new holder's claim.
 
-That is the rule interns should remember:
+That is the rule to remember:
 
 ```text
 Acquire atomically creates ownership.
@@ -302,7 +331,7 @@ The word "expiry" hides two unrelated fields on the lock item. Confusing them is
 - Size the lease from observed worst-case work between renewals, not optimistic averages
 - Renew on progress (each checkpoint), never on a wall clock
 - Back the lock with a write fence, so correctness survives even a raced lock check
-- Verify ownership on release; never delete a claim unconditionally
+- Verify ownership on release; never delete a claim unconditionally, and log a release that finds someone else's claim
 
 ---
 
@@ -319,4 +348,4 @@ The word "expiry" hides two unrelated fields on the lock item. Confusing them is
     ??? success "Answer"
         A's release must fail because the stored token is now `bbb`, not `aaa`. Release is `delete only if claim_token == my token`. Without that atomic ownership check, A would delete B's live claim and reopen the double-run race.
 
-*Next: [Step 7 · Queue and worker execution](step-7-queue-and-worker-execution.md) — the full run that survives crashes, deploys, and reconnects, with the lock as one part of the worker ritual.*
+*Next: [Step 7 · Queue and worker execution](step-7-queue-and-worker-execution.md), the full run that survives crashes, deploys, and reconnects, with the lock as one part of the worker ritual.*
