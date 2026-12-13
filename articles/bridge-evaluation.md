@@ -81,6 +81,6 @@ Steps 3 and 4 are the ones teams skip.
 
 ## Where this shows up next
 
-[Capstone 2 · What the model sees, and what it may do](capstone-2-what-the-model-sees.md) uses one idea from this page in its section on evals: a routing score grades a decision, and a turn can route correctly and still give the user the wrong thing. [Case study 4](case-study-4-chart-agent-as-built.md#scores-code-observe-only-on-every-turn) shows the scores that replaced it, one per real failure, computed by code on every chart turn.
+[Capstone 2 · What the model sees, and what it may do](capstone-2-what-the-model-sees.md) uses one idea from this page in its section on evals: a routing score grades a decision, and a turn can route correctly and still give the user the wrong thing. [Case study 4](case-study-4-chart-agent-as-built.md#scores) shows the scores that replaced it, one per real failure, computed by code on every chart turn.
 
 *Next: [Capstone 2 · What the model sees, and what it may do](capstone-2-what-the-model-sees.md).*
