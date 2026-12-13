@@ -32,7 +32,7 @@ def transitions(before: dict[str, str], after: dict[str, str]) -> Counter:
 
 **Prove It Works.** Check the real artifact, not a proxy or a self-report. One production failure looked like a weak model ignoring an output-language instruction. Language detection worked. The instruction never reached the model. What found it was opening the generation span in the trace and reading the exact prompt the model received, instead of the request span or the code that was supposed to build it. The regression test now asserts that the instruction is present at the model boundary.
 
-**Where you build it.** The [evaluation bridge](bridge-evaluation.md) teaches the minimum evaluation loop. [Case study 4](case-study-4-chart-agent-as-built.md#scores) applies it to the chart agent, and [Capstone 2](capstone-2-what-the-model-sees.md#3-evals-if-routing-was-right-and-the-answer-was-wrong-the-eval-was-wrong) explains why a routing score alone was the wrong target.
+**Where you build it.** The [evaluation bridge](bridge-evaluation.md) teaches the minimum evaluation loop. [Case study 4](case-study-4-chart-agent-as-built.md#scores) shows the code scores the chart agent writes on every turn, and [Capstone 2](capstone-2-what-the-model-sees.md#3-evals-if-routing-was-right-and-the-answer-was-wrong-the-eval-was-wrong) explains why a routing score alone was the wrong target.
 
 ## Do I need a deep agent at all, and what is the smallest thing that works? { #do-you-need-a-deep-agent }
 
