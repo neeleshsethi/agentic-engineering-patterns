@@ -1,41 +1,31 @@
 ---
-summary: "The production problem, what a deep agent is, the design principles, and the build order."
+summary: "Who this series is for, the mistakes it teaches from, the agent we built, and the build order."
 ---
 
 # Chapter 1 · Problem, design, and implementation plan
 
-Start with the problem, not the framework.
+This series is for engineers designing an agent that real users will depend on. It teaches from the architecture mistakes we made building one, and from the small things behind them that nobody warned us about.
 
-A user asks a business question. The system should produce a sourced research report. Before it calls expensive tools, a human should see and approve the plan. The work may take forty minutes. The browser may disconnect. A worker may crash halfway through. A second worker should resume without duplicating the report.
+Most of those mistakes were not exotic. Each was a design decision we did not know we were making, so we made it by default:
 
-That is the system we are building in this series.
+| What went wrong | The decision we made by default | Where it is taught |
+| --- | --- | --- |
+| A default we injected kept overriding a country the user had already chosen | Where context enters the prompt, and what outranks it | [Step 2](step-2-context-injection.md) |
+| An explicit reset to "no entities" read back as "nothing was set" | How state tells "empty" apart from "absent" | [Step 1](step-1-state-and-checkpoints.md) |
+| The turn's save was cancelled whenever the browser closed the stream | Which code owns work that must finish | [Step 5](step-5-streaming-and-background-work.md) |
+| A finished run deleted a newer request's lock | Whether every write to a lock proves ownership | [Step 6](step-6-distributed-locks.md) |
 
-The agent inside it is a **deep agent**: one that drafts a multi-step plan, waits for a human to approve it, then carries it out over many tool calls and many minutes. Its working state lives in a database, not in one process, so the run can pause and resume. The contrast case is a one-pass agent that calls a tool once and answers, which this series calls reactive mode ([Step 8a](step-8a-reactive-mode-prompt.md)).
+[Capstone 1](capstone-1-nine-silent-failures.md) tells all nine in full. Each page in the series takes one of these decisions, lays out the options, says what we chose and what it cost, and names the technique in the words the rest of the field uses.
 
-The whole system is a **distributed system with an agent inside it**. A chatbot or an API handler that calls a model and returns never has to survive a crash halfway through a forty-minute job.
+## The agent we built
 
-## The problem
+You need a concrete agent to make these decisions about, so the series follows one.
 
-A crash is the easy failure, because you can see it. The dangerous one looks like this:
+A user asks a business question. The agent drafts a research plan. A human reads the plan and approves it before any expensive tool runs. Then the agent carries the plan out over many tool calls and up to forty minutes, and produces a sourced report.
 
-```text
-HTTP request: 200 OK
-Logs:         normal
-User sees:    plausible report
-Reality:      wrong country, duplicated work, stale context, or invented number
-```
+This is a **deep agent**: one that drafts a multi-step plan, waits for a human to approve it, then carries it out over many tool calls and many minutes. Its working state lives in a database, not in one process, so the run can pause and resume. The contrast case is a one-pass agent that calls a tool once and answers, which this series calls reactive mode ([Step 8a](step-8a-reactive-mode-prompt.md)).
 
-This is the distinction the whole series turns on:
-
-```text
-Transport success:
-  the request finished
-
-Semantic success:
-  the right context, state, plan, lock, persistence, and provenance rules held
-```
-
-An ordinary API often lets you treat those as the same thing. A production deep agent does not.
+The tutorial loop (call the model, run a tool, return the answer) hides most of the decisions in the table above. They appear the moment the agent has to wait for a person, run longer than one request, or be resumed by a different process. That is where our mistakes came from.
 
 ## The design decisions
 
@@ -108,19 +98,17 @@ Here is what happens at each stage and what can go wrong at each boundary.
 
 **Final report persisted.** When the graph completes, the finished report is written to durable storage. The user can reload, share the link, or return a week later.
 
-## What makes this a distributed system
+## Where the decisions hide
 
-Each stage of the lifecycle runs in a different context:
+Each stage of that run happens in a different place:
 
 - The **API process** handles the question and the approval.
-- The **queue** holds intent across process boundaries.
+- The **queue** holds the approved run until a worker is free.
 - The **worker** executes the plan.
-- The **checkpoint store** persists state across crashes and deploys.
-- The **SSE stream** connects the browser to live progress without keeping the work alive.
+- The **checkpoint store** keeps state across crashes and deploys.
+- The **stream** shows the browser live progress without keeping the work alive.
 
-The standard tutorial loop (call model, run tool, return answer) never shows this. When work must outlive the request that started it, you are no longer writing a request handler. You are operating a small distributed system, and every boundary between those components is a place where state can be lost, duplicated, or corrupted while every individual component still reports success.
-
-The rest of this series covers how to prevent the `200 OK`, wrong-answer failure at each of those boundaries.
+Every hand-off between two of these is a decision about who owns what. Most of our mistakes sat at one of those hand-offs, and most of them did not throw an error. The run finished, and the answer was still wrong. The rest of the series takes the hand-offs one at a time.
 
 ## Terms you'll meet
 
@@ -138,11 +126,10 @@ Chapters 2 and 3 use these words before the steps that teach them. One sentence 
 ---
 
 !!! check "You should now understand"
-    - The production problem this series solves
-    - Why a deep agent is a distributed system with an agent inside it
+    - Why most of our mistakes were decisions made by default
+    - What a deep agent is, and why its decisions stay hidden in the tutorial loop
     - The design decisions that shape the implementation
     - The step-by-step build plan for the rest of the chapters
-    - Why `200 OK` and "the work was correct" are not the same thing
 
 ??? question "Try this"
     **Your team builds a request handler that calls an LLM, lets it pick tools, and returns the result, all in one HTTP request. They want to add human approval before any expensive tool runs. A colleague says: "Easy, just interrupt the function, wait for the approval callback, then resume." What breaks with that design, and what has to change?**
@@ -150,4 +137,4 @@ Chapters 2 and 3 use these words before the steps that teach them. One sentence 
     ??? success "Answer"
         The approval can take minutes or days, because a human reads and approves asynchronously. Holding an HTTP connection open that long is not possible in practice (timeouts, load balancers, client disconnects). Approval changes the system topology: the first request produces the plan and returns; the human approves out-of-band; a second request resumes the run. This requires (1) durable checkpointed state so any replica can pick up the run, (2) a pause mechanism (`interrupt()`) that serializes the graph to storage rather than blocking a thread, and (3) a separate resume endpoint that delivers the human's decision. The single-function model doesn't survive crossing an HTTP boundary.
 
-*Next: [Chapter 2 · Designing a deep agent](ch2-designing-a-deep-agent.md) — you have been handed this problem; work out the questions to ask before drawing any boxes.*
+*Next: [Chapter 2 · Designing a deep agent](ch2-designing-a-deep-agent.md). You have been handed this problem; work out the questions to ask before drawing any boxes.*
