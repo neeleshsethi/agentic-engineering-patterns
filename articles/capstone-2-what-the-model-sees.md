@@ -1,5 +1,5 @@
 ---
-summary: "Four design calls we had to make twice: when to read a file, how far back the chart agent can reach, what an eval should grade, and how much freedom the model gets."
+summary: "Four architecture mistakes from one analytics agent, and the small thing behind each: when a file gets read, how far back the chart agent can reach, what an eval grades, and how much freedom the model gets."
 ---
 
 # Capstone 2 · What the model sees, and what it may do
@@ -12,30 +12,32 @@ Change the turn 1 chart to a line instead of bar.
 
 The agent can't do it. Its chart step was given the tables from this turn and the turn before, and turn 1 has fallen out of that window. The data is sitting in storage. The model can't see it.
 
-That failure is the subject of this page, along with three other design calls from the same agent. Each one decides what the model sees or what it may do. Each looked reasonable on the day it was made:
+That is one of four architecture mistakes on this page. All four came from the same agent, all four looked reasonable on the day, and each turns on a small thing that is easy to miss:
 
-| Call | The question | First answer | What we learned |
+| Call | The mistake | What broke | The small thing |
 | --- | --- | --- | --- |
-| Files | When does an uploaded file get read? | Paste it into the prompt (rejected before launch) | Put an index in the prompt and the content behind a tool. |
-| Chart context | Which tables can the chart agent see? | This turn and the one before | Users refer back by meaning, not by recency. |
-| Evals | What do we grade? | The routing decision | A right route with a wrong answer is a failed turn. |
-| Autonomy | How much may the model do with source data? | As little as possible | Freedom is a setting. Re-set it when the model changes, and only as far as code can check. |
+| Files | Convert every deck to PDF at upload, so the model could see the slides | The upload task ran out of memory | Extracting at upload was right. Heavy work on that path was not. |
+| Chart context | Give the chart agent this turn's tables and the last turn's | "Change the turn 1 chart" failed | Users refer back by meaning, not by recency. |
+| Evals | Grade the routing decision | Right route, wrong answer, passing score | A score on an internal step can't see what the user sees. |
+| Autonomy | Keep the model on a short leash with source data | Safe, but not autonomous enough | A restriction is tuned to the model you had on the day. |
 
 The safe mental model is:
 
 > **Put an index in the prompt and the content behind a tool. Let code own the numbers. Then give the model as much freedom as code can check.**
 
-> **Design questions:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · [When the requirements change, what do I do with the design I already have?](ch2-designing-a-deep-agent.md#when-requirements-change) · **Principles:** Guard the Context Window, Boundary Discipline, Redesign From First Principles
+Each section goes in the same order: the mistake, the options, what we chose and what it cost, the technique's standard name, and the principle behind the call. The names come from [LangChain's guide to context engineering in Deep Agents](https://docs.langchain.com/oss/python/deepagents/context-engineering), which ships several of these techniques as defaults, so each section says where we kept the default and where we changed it.
+
+> **Design questions:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · [When the requirements change, what do I do with the design I already have?](ch2-designing-a-deep-agent.md#when-requirements-change) · **Principles:** Boundary Discipline, Redesign From First Principles, Guard the Context Window, Test Behavior, Not Implementation, Prove It Works
 
 [Capstone 1](capstone-1-nine-silent-failures.md) was about infrastructure that returned `200 OK` while the run went wrong. This page moves up a layer, to design. Two names recur below. A **table ref** such as `t1.1` means "the first table from turn 1", and a **chart id** such as `c1` means "the first chart in the chat". Code assigns both, and the model uses them to point at things.
 
-## 1 · Files: read at chat time, or extract first?
+## 1 · Files: the conversion that ran out of memory
 
-The file case came first, and it set the pattern the chart agent should have followed.
+**The mistake.** An early version converted every uploaded deck to PDF with an office suite, so the model could look at the slides. The conversion ran inside the upload request. It needed about 2.6 GB in a 4 GB task, and the task was killed for running out of memory. Reading chart data from the file's own XML replaced it.
 
-A user drops a 30-slide deck into the chat and asks about slide 12. Something has to turn the bytes into text and tables. The design question is when, and who holds the result.
+The conversion sat on the upload path because of an earlier choice, and that choice was right. A user drops a 30-slide deck into the chat and asks about slide 12. Something has to turn the bytes into text and tables. The question is when, and who holds the result.
 
-We had four options on the whiteboard:
+**The options.** We had four on the whiteboard:
 
 | Option | When the file is parsed | What it costs |
 | --- | --- | --- |
@@ -44,7 +46,7 @@ We had four options on the whiteboard:
 | Mount the uploads as a folder the model can browse | Whenever the model opens a file | Reads go around the check that a file belongs to this chat. |
 | Extract at upload, read through tools | Once, when the file arrives | Slower uploads, and every file is parsed whether or not anyone asks about it. |
 
-We chose the last row. The upload does the slow work before the user asks anything:
+**The choice.** The last row. The upload does the slow work before the user asks anything:
 
 ```python
 def upload(chat_id: str, data: bytes) -> str:
@@ -56,9 +58,7 @@ def upload(chat_id: str, data: bytes) -> str:
     return parsed.status_line                # "PowerPoint, 20 slides, 1 picture could not be read"
 ```
 
-A **part** is the unit the agent reads: `slide:12`, `sheet:Data`, `page:3:table:1`. The status line is what the user sees on the file in the chat, so a picture that couldn't be read shows up there, before anyone asks about it.
-
-In return, each file is parsed once, and every later read is one storage lookup of an already-parsed table: fast, and the same answer every time.
+A **part** is the unit the agent reads: `slide:12`, `sheet:Data`, `page:3:table:1`. The status line is what the user sees on the file in the chat, so a picture that couldn't be read shows up there, before anyone asks about it. Each file is parsed once, and every later read is one storage lookup: fast, and the same answer every time.
 
 The model never sees the file. It sees a catalog of the files in the chat:
 
@@ -70,29 +70,31 @@ e5f6a7b8  sales_2025.xlsx          Excel, 3 sheets         (attached earlier)
 
 and asks for parts by name with `read_attachment(id, "slide:12")`. The tool returns a short note of what was read and what wasn't, and the full rows go into the agent's state, where charts and citations pick them up.
 
-The costs in the last row are real, and the design pays them on purpose:
+**What it costs.** The design pays these on purpose:
 
 - **The upload waits.** Picture reads run during the upload request: 8 at a time, up to 24 per file. A deck full of charts takes longer to attach.
 - **Every file is parsed, asked about or not.** The alternative moves the wait, and the failures, into the middle of an answer.
 - **A parser bug is baked into stored parts.** The design limits this. Cells are stored as the raw strings from the file, and numbers and header names are worked out when a part is read. A fix to the number parser applies to old uploads without a re-upload.
-- **Heavy conversion can't live on that path.** An early version used an office suite to convert each deck to PDF so the model could see the slides. It needed about 2.6 GB inside a 4 GB task and was killed for running out of memory. Reading chart data from the file's own XML replaced it.
+- **Heavy work can't live on that path.** That is the mistake at the top of this section. The right place to parse a file is the wrong place for a job that needs most of the task's memory.
 
 The parser will still misread some layouts: merged headers, two tables on one sheet. The escape hatch is `run_python` with `part: "original"`, which puts the raw file in a sandbox, an isolated process where the model's code runs, so the model can parse it with pandas.
 
-The folder option came back only for tool results too big for the prompt: those go to a read-only path the model can `grep`. Uploads are never mounted, so every file read still passes the check that ties it to this chat.
+The folder option came back for one job: tool results too big for the prompt go to a read-only path the model can `grep`. Uploads are never mounted, so every file read still passes the check that ties it to this chat.
 
-**The lesson.** Decide where content lives before you decide what the prompt says. A prompt that holds content grows with every turn and every loop step. A prompt that holds an index stays the same size, and the content is one tool call away.
+**Names for it.** The catalog with parts read on demand is **progressive disclosure**: the prompt carries a one-line description of everything, and full content loads only when it's needed. Deep Agents does the same for skills. It reads each skill's frontmatter at startup and loads the rest only when the skill looks relevant. The read-only path is **context offloading**. Deep Agents does it by default: a tool result over 20,000 tokens is written to the backend, and the model gets a file path and a short preview. We kept that middleware and changed three things. Offloads live in object storage per chat, so they survive later turns. Their content is reflowed to one value per line, so `grep` and line-range reads page through it cleanly. And the path is read-only, so the model can't edit its own evidence.
+
+**Principle: Boundary Discipline.** Parse raw data into your own types where it enters the system, and trust those types inside. The upload is that boundary: bytes become named parts once, and every later step reads parts. The tool is a second boundary: `read_attachment` checks that the file belongs to this chat on every read, which is why mounting the uploads lost.
 
 ## 2 · Charts across turns: the window that guessed wrong
 
-The first chart agent did not follow that lesson. It got the tables from the current turn and the previous turn, and nothing older:
+**The mistake.** The first chart agent got the tables from the current turn and the previous turn, and nothing older:
 
 ```python
 def chart_context(turn: int) -> list[Table]:
     return tables_from(turn) + tables_from(turn - 1)    # the window
 ```
 
-Back to the chat from the top of the page:
+It looked reasonable. Most edits are about the chart just drawn, and old tables cost prompt space. Back to the chat from the top of the page:
 
 ```text
 Turn 1   "Monthly sales by account"        → t1.1, 10,000 rows → c1 (bar)
@@ -102,9 +104,9 @@ Turn 3   "Change the turn 1 chart to a line instead of bar"
 
 On turn 3 the window holds turns 3 and 2. The table behind `c1` is gone, so the agent can't edit `c1`.
 
-Widening the window does not fix it. Add one more turn and the prompt carries 15,000 rows the agent doesn't need. To switch a bar to a line, it needs the chart's code and the table's columns. Make the window bigger again and the user refers back one turn further. Any fixed window is a bet on how far back users reach, and users reach back by meaning ("the turn 1 chart", "the accounts one"), not by distance.
+**The options.** Widening the window does not fix it. Add one more turn and the prompt carries 15,000 rows the agent doesn't need. To switch a bar to a line, it needs the chart's code and the table's columns. Make the window bigger again and the user refers back one turn further. Any fixed window is a bet on how far back users reach, and users reach back by meaning ("the turn 1 chart", "the accounts one"), not by distance.
 
-The fix separates two things the first version treated as one: what the model reads to decide, and what code needs to draw.
+**The choice.** Separate two things the first version treated as one: what the model reads to decide, and what code needs to draw.
 
 | | Who needs it | Where it lives |
 | --- | --- | --- |
@@ -114,8 +116,6 @@ The fix separates two things the first version treated as one: what the model re
 | Anything else | The model, sometimes | One tool call away: `read_result_rows`, `search_chat` |
 
 A **profile** is a summary of a table the model can design from: the column names and types, a few statistics per column, then the first and last rows. Ten thousand rows of monthly sales become a few dozen lines.
-
-In code:
 
 ```python
 def chart_context(chat: Chat, turn: int, target_charts: list[str]) -> dict:
@@ -147,15 +147,21 @@ served        code fills in all 10,000 rows of t1.1 when the chart loads
 
 The model never held the 10,000 rows. A saved chart stores code and no rows, and the route that serves it fills them in, so a chart can't drift from the table it claims to use.
 
-This design costs something too. A table outside the prompt is one tool call away, and the model has to make that call. Ask for a new chart over an older table and the agent must read it first; if it doesn't, it works without it. The fix is in the handoff: the main agent names the table ref in its notes to the chart agent, and the chart agent reads it. [Case study 3](case-study-3-chart-agent.md) is the full design that came out of this failure, and [Case study 4](case-study-4-chart-agent-as-built.md) is how it shipped.
+**What it costs.** A table outside the prompt is one tool call away, and the model has to make that call. Ask for a new chart over an older table and the agent must read it first; if it doesn't, it works without it. The fix is in the handoff: the main agent names the table ref in its notes to the chart agent, and the chart agent reads it. [Case study 3](case-study-3-chart-agent.md) is the full design that came out of this failure, and [Case study 4](case-study-4-chart-agent-as-built.md) is how it shipped.
 
-**The lesson.** A context window should not be a guess about the user. Keep everything reachable, put an index in the prompt, and load content by reference: the chart being edited, the table named in the notes. It is the same rule as the files section.
+**Names for it.** Three techniques, each a little different from the framework default:
+
+- **Context offloading.** Deep Agents offloads by size: a result over a threshold leaves the prompt, and a path and a preview stay behind. Here every table leaves the prompt as soon as it's stored, whatever its size, and the table list is the index.
+- **Compression.** Deep Agents compresses the conversation: when it nears 85% of the model's window, it summarizes the history and keeps the most recent part. The chart agent compresses one table at a time, when that table is over its budget. The design first sent big tables to the generic offload, which leaves a path and the first few rows. It shipped with a profile instead, because column types and ranges are what the model needs to design a chart. The first ten rows of 10,000 rows of sales show ten accounts and none of the range.
+- **Context isolation.** The chart agent is a sub-agent with its own context. Deep Agents' `task` tool starts a sub-agent in a fresh context and gets back one final report. Our chart agent's prompt is built by code from a fixed list: earlier questions and answers, the main agent's notes, this turn's tables, and the two lists. It hands back the charts that now exist.
+
+**Principle: Redesign From First Principles.** Widening the window would have bolted the new requirement onto the old design. The useful question was what we'd build if "users refer back to any turn" had been an assumption from the start. The answer split storage from the prompt. **Guard the Context Window** shaped the rest: the prompt carries refs and summaries, and the bulk stays out.
 
 ## 3 · Evals: if routing was right and the answer was wrong, the eval was wrong
 
-Our first evaluation graded routing: which data sources the agent chose. It never ran retrieval or looked at the answer. That is cheap, and it covers a small part of the turn.
+**The mistake.** Our first evaluation graded routing: which data sources the agent chose. It never ran retrieval or looked at the answer. That is cheap, and it covers a small part of the turn.
 
-A routing score can't see the failures we hit. The agent picks the right source and then:
+**What broke.** A routing score can't see the failures we hit. The agent picks the right source and then:
 
 | The route was right, and | A routing score says | The user sees |
 | --- | --- | --- |
@@ -163,7 +169,7 @@ A routing score can't see the failures we hit. The agent picks the right source 
 | The edit changed every chart instead of the one asked for | Pass | Three charts changed, one was asked for |
 | A figure in the text was never read from the rows | Pass | A number nobody can trace |
 
-If the route was right and the answer was wrong, the eval was measuring the wrong thing. Grade what the user gets. The chart agent writes one score per failure a quality review found, computed by code from the saved turn:
+**The choice.** If the route was right and the answer was wrong, the eval was measuring the wrong thing. Grade what the user gets. The chart agent writes one score per failure a quality review found, computed by code from the saved turn:
 
 ```python
 def answer_consistent(answer: str, saved_charts: set[str]) -> float:
@@ -171,19 +177,21 @@ def answer_consistent(answer: str, saved_charts: set[str]) -> float:
     return 1.0 if cited <= saved_charts else 0.0
 ```
 
-Two more are `edit_scoped` (on an edit turn, only the charts asked for changed) and `numbers_bound` (every number in the chart is in a stored table). The scores are observe-only: they are written to the trace and never block a save or change what the user sees. Blocking belongs to the checks that run before a chart is saved. A noisy score that could block would break production.
+Two more are `edit_scoped` (on an edit turn, only the charts asked for changed) and `numbers_bound` (every number in the chart is in a stored table).
 
-Code scores have a limit. They check only what can be stated exactly. Whether a chart is clear, or whether the agent reused the right table, needs a second model as a judge, and those judges are not built yet. [Bridge · Evaluating an agent](bridge-evaluation.md) covers datasets, graders and how to compare two runs.
+The scores are observe-only. They are written to the trace and never block a save or change what the user sees. Blocking belongs to the checks that run before a chart is saved. A noisy score that could block would break production.
 
-**The lesson.** Grade the outcome the user sees, and tie each score to a failure someone hit. Keep routing scores as a diagnostic for finding where a failed turn went wrong.
+**What it costs.** Code scores check only what can be stated exactly. Whether a chart is clear, or whether the agent reused the right table, needs a second model as a judge, and those judges are not built yet. [Bridge · Evaluating an agent](bridge-evaluation.md) covers datasets, graders and how to compare two runs.
+
+**Names for it.** Grading one step inside the agent is **component** (or trajectory) evaluation. Grading what the user got is **outcome** evaluation. Scores computed by code from the saved turn are **code-based graders**, as opposed to model judges.
+
+**Principle: Test Behavior, Not Implementation.** A test should fail when what the user sees breaks and keep passing when only the internals change. Break the answer and the routing score still passes, so it proved nothing about the answer. The route is internals. Keep routing scores as a diagnostic for finding where a failed turn went wrong, not as the grade.
 
 ## 4 · Autonomy: a setting you re-set as models improve
 
-Start with a guard we deleted. A middleware once held every data-source query until the uploaded file had been read. Replays of real turns showed the agent read the file first 20 times out of 20 on its own. The guard also couldn't tell a question about the file from a plain request for sales data, so it held those requests too. It protected against a behaviour the model in production didn't have, and it went.
+**The mistake.** We kept the model on a short leash, and the smallest example shows the cost. A middleware once held every data-source query until the uploaded file had been read. Replays of real turns showed the agent read the file first 20 times out of 20 on its own. The guard also couldn't tell a question about the file from a plain request for sales data, so it held those requests too. It protected against a behaviour the model in production didn't have, and it went.
 
-The same thing happened at a larger scale. Early on, the product team was cautious. They did not want the agent displaying data from the sources on its own. The agent could pass on what a source said. It could not do much with the numbers itself. The agent was safe, but it was not autonomous enough.
-
-A short leash looks like this in code, and the first chart pipeline had one:
+The same thing happened at a larger scale. Early on, the product team was cautious. They did not want the agent displaying data from the sources on its own. The agent could pass on what a source said. It could not do much with the numbers itself. A short leash looks like this in code, and the first chart pipeline had one:
 
 ```python
 CHART_TYPES = set(RENDERERS)              # one hand-written renderer per type
@@ -193,9 +201,9 @@ def pin(table_ref: str, chart_type: str) -> ChartChoice:
     return ChartChoice(table_ref, chart_type)
 ```
 
-Each rule like this fixed a real bug. Together they capped what the agent could do: no sales-as-bars with calls-as-a-line on one chart, no ratio that needed a computed column.
+**What broke.** Nothing crashed. Each rule like this fixed a real bug. Together they capped what the agent could do: no sales-as-bars with calls-as-a-line on one chart, no ratio that needed a computed column. The agent was safe, but it was not autonomous enough.
 
-Then the models changed. A current model can work in a sandbox and run a simulation that holds up, while every number it shows still traces to a source. So we gave it more freedom, in concrete steps:
+**The choice.** Then the models changed. A current model can work in a sandbox and run a simulation that holds up, while every number it shows still traces to a source. So we gave it more freedom, in concrete steps:
 
 - **It writes its own chart code.** No fixed list of types. It renders each chart at desktop and phone width (900 px and 380 px), looks at the screenshots, and fixes what it sees before saving. On edits, a mid-tier model saved 18 charts out of 18 that passed every check.
 - **It computes.** `run_python` joins tables from different turns and sources and builds new tables. One real turn drew actual volume with a projection and its confidence band.
@@ -232,22 +240,25 @@ Think of autonomy as a dial with a guard at each setting:
 | Pick | Choose a table and a chart type from a list | Our code draws every chart |
 | Build | Write chart code, join and compute tables, run simulations | Every number is bound to a stored table, every computed table keeps its script and inputs, and checks run before save |
 
-Turning the dial up has costs. New charts run on a top-tier model because writing the code is the hardest step. Edits over tables the agent already has moved to a mid-tier model only after a side-by-side run: a median of 22 seconds against 41, and the same drawings. And some guarantees end up in the prompt, not in code. The footnote "Target from the brand plan; not refreshed" comes from the chart agent's instructions, so it holds only as long as the model follows them. Know which of your guarantees are code and which are prompt.
+**What it costs.** New charts run on a top-tier model because writing the code is the hardest step. Edits over tables the agent already has moved to a mid-tier model only after a side-by-side run: a median of 22 seconds against 41, and the same drawings. And some guarantees end up in the prompt, not in code. The footnote "Target from the brand plan; not refreshed" comes from the chart agent's instructions, so it holds only as long as the model follows them. Know which of your guarantees are code and which are prompt.
 
-**The lesson.** The amount of freedom you give a model is a setting chosen for the model you had on the day you shipped. Re-test it when the model changes, by replaying real turns. Turn it up only as far as code can check the output, and keep grounding in code so that more freedom never means numbers with no source.
+**Names for it.** Running model-written code in an isolated process is **sandboxed code execution**. Deep Agents adds an `execute` tool when a sandbox backend is configured, and its guide advises writing large outputs to files. We went further. Every output comes back as a table stored with its script and inputs, so a computed number keeps its **provenance** and passes the same checks as a number from SQL.
+
+**Principle: Prove It Works.** Check the real thing. The guard and the leash both rested on a belief about how the model behaved, formed on an older model. Replaying real turns against the current model was the check. It let us delete the guard (**Subtract Before You Add**) and turn the dial up only as far as code can verify the output.
 
 ## The pattern
 
-| Call | What looked safe | What to do instead | Cost you accept |
-| --- | --- | --- | --- |
-| Files | Put the file in the prompt, or parse it when asked | Extract once at upload; show a catalog; read parts through tools | Slower uploads; parsing files nobody asks about |
-| Chart context | A window of recent turns | Keep every table reachable; list them all; load rows by reference; profile what's too big | The model must make a tool call for older tables |
-| Evals | A high routing score | Score the user's outcome, one score per real failure | Code scores check only what can be stated exactly |
-| Autonomy | Keep the model on a short leash | Re-set the dial when models change; code owns the numbers at every setting | A stronger model on the hard steps; some guarantees live in the prompt |
+| Call | The mistake | What to do instead | Cost you accept | Technique · principle |
+| --- | --- | --- | --- | --- |
+| Files | Heavy conversion on the upload path | Extract once at upload; show a catalog; read parts through tools | Slower uploads; parsing files nobody asks about | Progressive disclosure, offloading · Boundary Discipline |
+| Chart context | A window of recent turns | Keep every table reachable; list them all; load rows by reference; profile what's too big | The model must make a tool call for older tables | Offloading, compression, isolation · Redesign From First Principles |
+| Evals | A high routing score | Score the user's outcome, one score per real failure | Code scores check only what can be stated exactly | Outcome evaluation, code-based graders · Test Behavior, Not Implementation |
+| Autonomy | Keep the model on a short leash | Re-set the dial when models change; code owns the numbers at every setting | A stronger model on the hard steps; some guarantees live in the prompt | Sandboxed execution, provenance · Prove It Works |
 
 ## Review checklist
 
 - Does the prompt hold an index, with the content one tool call away?
+- Is anything heavy running on a path every request takes, like the upload?
 - Can the agent reach every table in the chat, whatever turn it came from?
 - Does each eval score grade something the user sees, and name the failure it catches?
 - For each restriction on the model, has it been replayed against the current model?
@@ -256,9 +267,10 @@ Turning the dial up has costs. New charts run on a top-tier model because writin
 ---
 
 !!! check "You should now understand"
-    - Why files are extracted at upload and read through tools, and what that choice costs
+    - Why files are extracted at upload and read through tools, and why heavy conversion can't share that path
     - Why a fixed window of recent turns breaks on "change the turn 1 chart"
     - How to keep every table reachable while the prompt holds only an index, rows by reference, and profiles
+    - Where each fix matches a standard technique (progressive disclosure, offloading, compression, isolation) and where it departs from the framework default
     - Why a right route with a wrong answer is a failed eval, and what to score instead
     - Why autonomy is a setting to re-test as models improve, and what code must guarantee before you turn it up
 
