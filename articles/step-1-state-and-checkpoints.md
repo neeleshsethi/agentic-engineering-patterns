@@ -208,7 +208,11 @@ The factory has a cost. Every new turn-scoped key has to be added to it, and a k
 
 A different design takes the key out of saved state altogether. LangGraph has **runtime context**, values passed with `context=` on every invoke and readable by nodes, tools and middleware, and never checkpointed. A request-only value kept there cannot go stale, because it is never saved. The price is that whatever starts or resumes the run has to supply it every time, including a worker resuming a paused run. This series keeps `user_context` in state and makes the factory write it.
 
-**Principle · Encode Lessons in Structure.** When a rule keeps being written down as an instruction, turn it into code. "Remember to write `raw_question`" became a function that cannot be called without it.
+**Principle · Encode Lessons in Structure.** A lesson is a mistake you have already made once. The principle says to keep the rule that prevents it in code that runs, not in text someone has to remember.
+
+- **The mistake:** a route started a turn without writing `raw_question`, so a node read the previous turn's question.
+- **Where the rule lived:** a convention spread over three files, "remember to write `raw_question`".
+- **Where it lives now:** the factory above. A caller that leaves the question out gets an error from Python before the graph runs.
 
 ## Explicit empty values versus missing values
 

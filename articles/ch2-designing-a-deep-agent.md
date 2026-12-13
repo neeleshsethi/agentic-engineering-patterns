@@ -206,9 +206,19 @@ tool call                   rejected: an extra round trip, and the model can ski
 middleware before the call  chosen:   injected after the checkpoint is read, never stored
 ```
 
-**Encode Lessons in Structure.** When a rule can be checked by code, make it code, and when the code exists, do not also say it in the prompt. The sub-agent rule became a middleware that removes tools from the request:
+**Encode Lessons in Structure.** A lesson is a mistake you have already made once. The principle says to keep the rule that prevents it in code that runs, not in text someone has to obey.
+
+- **The mistake:** the model called the framework's sub-agent tool, whose retrievals skip the approval gate.
+- **Where the rule lived:** one line in the system prompt, which the model could ignore.
+- **Where it lives now:** a middleware that removes the tool from every request, so the model is never offered it.
+
+```text
+Before, in the system prompt:
+  Do not use the `task` tool.
+```
 
 ```python
+# After, in code:
 class AllowedToolsMiddleware(AgentMiddleware):
     def _filter(self, request):
         tools = [t for t in request.tools if t.name in self._allowed]
