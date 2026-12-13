@@ -1,5 +1,5 @@
 ---
-summary: "The frontend closes the stream the moment it sees the end event, and that cancels any save you placed after it. Start required work before the last frame."
+summary: "The frontend closes the stream the moment it sees the end event, and that cancels any save you placed after it. And a stream with no end event isn't always a dropped connection. Both halves of the terminal-frame contract."
 ---
 
 # Step 5 · Streaming and background work
@@ -186,6 +186,106 @@ The assertion is on what a user would see next time: the turn is in history. It 
 
 **Principle · Test Behavior, Not Implementation.** Assert what the code's users can observe. A happy-path test only checks the order the code happens to run in, and this bug lives in the order.
 
+## The client's half: a missing `end` isn't always a drop
+
+The bug above was the server trusting `end` too much. The same week, the frontend shipped the mirror image: it trusted a *missing* `end` too much.
+
+**The mistake.** The frontend added **reattach**. If you close the tab mid-answer and come back, the browser reconnects to the running turn and keeps showing it. To decide when to reattach, it asked one question: *did my stream end with an `end` frame, or was it cut off?*
+
+```python
+def on_stream_closed(got_end_frame):
+    if not got_end_frame:                              # "the connection dropped"
+        reattach()
+        state["messages"] = server.get_history(chat_id)   # replaces the list, doesn't merge
+```
+
+That rule is true for quick answers, which always finish with `end`. It is false for deep mode at the plan gate. There the server sends an `interrupt` frame and closes the stream **on purpose, with no `end`**, because the real work starts later, after the user clicks Approve ([Step 3](step-3-planning-and-human-approval.md#the-pause-primitive-interrupt)).
+
+| Mode | How its stream finishes |
+| --- | --- |
+| Quick | Always with an `end` frame |
+| Deep, at the plan gate | An `interrupt` frame, then the stream closes. No `end`. |
+
+**What broke.** The chat went blank right after the plan appeared. Only the user's question stayed on screen. Step through it:
+
+<div class="scrubber" data-scrubber markdown="0">
+  <div class="scrubber-stage">
+    <div class="scrubber-step">
+      <span class="scrubber-time">+0 s · the question</span>
+      <div class="scrubber-caption">The user asks a deep question. The browser holds the question in its state; React draws the screen from that list.</div>
+      <pre class="scrubber-item">state["messages"] = [question]</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">+14 s · the gate</span>
+      <div class="scrubber-caption">The server streams status, then the plan, then interrupt, and closes the stream on purpose. The plan card appears.</div>
+      <pre class="scrubber-item">frames: status → plan → interrupt → (stream closes, no "end")
+state["messages"] = [question, plan card]   <span class="ok">← correct so far</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">+14 s · the wrong conclusion</span>
+      <div class="scrubber-caption">The close handler asks one question. For deep mode at the gate the answer is "no" by design, but the handler reads it as a dropped connection.</div>
+      <pre class="scrubber-item">got an "end" frame?   no
+conclusion: "the connection dropped"   <span class="bad">✗ wrong</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">+14 s · reattach and reload</span>
+      <div class="scrubber-caption">It reattaches, marks history stale, and reloads history from the server. At the gate, the server's history holds only the question: the plan card isn't saved as a message, and the report is saved only when it's done.</div>
+      <pre class="scrubber-item">GET /chat/{id}/stream     reattach
+GET /chats/{id}           history reload ×2
+server history = [question]   <span class="warn">← no plan yet</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">+14 s · the list is replaced</span>
+      <div class="scrubber-caption">The reload replaces the list instead of merging into it. The plan card leaves the list, so it leaves the screen.</div>
+      <pre class="scrubber-item">state["messages"] = [question]   <span class="bad">✗ plan card wiped</span>
+screen: only the question</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">later · the backend was fine</span>
+      <div class="scrubber-caption">The user went Home, reopened the chat (which brought the plan back) and approved it. The worker ran and finished normally. Every server log said success; the frontend had simply thrown away what it was showing.</div>
+      <pre class="scrubber-item">worker: run finished   <span class="ok">← backend worked</span>
+frontend: reattach + 2 history reloads in the same second   <span class="warn">← where the bug was</span></pre>
+    </div>
+  </div>
+</div>
+
+The reattach change had tests, and they passed. They covered quick chats, the only mode where "no `end`" really does mean a drop.
+
+**The choice.** Fix the first wrong step, not the symptom. The quick patch would have stopped the history reload from wiping messages. But the reload was only the last step. The first wrong step was deciding "dropped" at all. So the fix teaches the client that `interrupt` is a proper finish too:
+
+```python
+def on_interrupt(frame):
+    show_plan_card(frame)
+    mark_turn_finished(answered=True)     # "this turn ended normally"
+
+def on_stream_closed():
+    if turn_finished:                     # now True at the gate
+        return                            # no reattach, no history reload
+    reattach()
+```
+
+In the real code that was two small changes in the chat store. On `interrupt`, mark the plan bubble as finished drawing, which stops the reattach. Also mark the turn answered, which stops a history reload that the next queue check would otherwise trigger on its own.
+
+A review comment found a second path. A message sent while another is running waits in a queue and runs on the same connection, and that queued turn got fresh handlers without the fix. So the fix became a wrapper applied to **every** turn's handlers, not a change to one of them:
+
+```python
+def ends_at_gate(handlers):
+    original = handlers.on_interrupt
+    def on_interrupt(frame):
+        original(frame)
+        mark_turn_finished(answered=True)
+    handlers.on_interrupt = on_interrupt
+    return handlers
+```
+
+Two new tests render the real plan card and click the real Approve button: one for a direct deep send, one for a queued deep turn. Each fails without its fix and passes with it.
+
+**What it costs.** The client now has to know every frame that can legitimately end a stream. Add a third way to finish, such as a clarifying question that also pauses, and the same bug comes back unless that frame is added to the list. Naming the terminal frames in one place, shared by server and client, is what stops that.
+
+**Names for it.** The set of frames that may end a stream is part of the **stream protocol**, its **terminal states**. Treating "no `end`" as an error is **inferring failure from absence**. That is safe only when absence has exactly one cause. Replacing state with a server snapshot instead of merging is a **last-write-wins** reload, and it loses any client-only state the snapshot doesn't hold yet.
+
+**Principle · Fix Root Causes.** A missing signal isn't always an error. When code guesses from a missing signal, list every case where that signal is missing on purpose, and fix the guess, not what the guess triggered.
+
 ## Guardrails
 
 - Never place a required write after a terminal `yield`; start it before, as an owned task
@@ -193,6 +293,9 @@ The assertion is on what a user would see next time: the turn is in history. It 
 - Detach only work that must finish; let everything else cancel with the stream
 - Remember `CancelledError` is a `BaseException`; `except Exception` will not see it
 - Test with a real early disconnect, and poll for the result
+- List every frame that may legitimately end a stream (`end`, `interrupt`) in one place the client and server share; treat only the rest as a drop
+- When the client reloads from the server, merge or check what the snapshot can't hold yet; don't replace the list
+- Test reattach logic in every mode, including a deep turn stopped at its gate and a queued turn
 
 ---
 
@@ -201,6 +304,7 @@ The assertion is on what a user would see next time: the turn is in history. It 
     - Why `CancelledError` escapes `except Exception`, and why that left no log
     - Why the background task fixes only the window after `end`
     - Why the disconnect test needs a real server and a polling assertion
+    - Why a stream with no `end` frame isn't always a dropped connection, and why the fix belongs at the guess, not the reload
 
 ??? question "Try this"
     **You move the save before `yield end` as a plain `await`. A teammate says the user now waits for the database. Is that a real problem?**
