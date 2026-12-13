@@ -26,6 +26,8 @@ decide whether to call a data source, call it at most once, answer
 
 The one-call limit is on the data-source tool. File tools such as `read_attachment` and `run_python` can loop, so reactive mode caps a turn at 30 model calls, against 60 in deep mode. [Chapter 2](ch2-designing-a-deep-agent.md#do-you-need-a-deep-agent) explains why the agent has two modes at all. Most questions need no plan, so they get none.
 
+The agent was later redesigned around pulling context instead of pushing it: each turn starts from a cleared transcript, big results go to files, held tables are read by reference, and most middlewares were deleted. [Capstone 3](capstone-3-pull-dont-push.md) covers that redesign. Where this page and Capstone 3 differ, Capstone 3 is current.
+
 ## What the reactive prompt carries
 
 Reactive mode has no gate to hold the model inside a workflow, so its prompt carries more judgment than deep mode's. It is one template, assembled in a fixed order:
@@ -37,11 +39,13 @@ Reactive mode has no gate to hold the model inside a workflow, so its prompt car
 | Tool decision rule | Use carried data, query, ask, or rebuild charts. |
 | Source routing guidance | The source catalog and its routing rules. |
 | User context | Default brand and country, access, market rules. |
-| Conversation and memory | Prior messages, memory, glossary, business rules. |
+| Memory | Memory, glossary, business rules. |
 | Shared rule blocks | Entity resolution, clarification, source routing, carryover reuse, elicitation relay, chart rebuild. |
 | Action branches | Exactly one of: data query, direct answer, clarification, chart rebuild. |
 | After-tool and fidelity rules | Keep tables, caveats and footnotes from the source. |
 | Final answer schema | The required JSON response. |
+
+Earlier turns are not in the template. Each turn starts from a cleared transcript, and middleware puts the `[Carried data]` and earlier-turns blocks in front of the user's message on every call ([Capstone 3](capstone-3-pull-dont-push.md#5-what-the-prompt-sees-of-earlier-turns)).
 
 The first job on a data question is deciding whether to call a data source at all:
 
@@ -49,7 +53,7 @@ The first job on a data question is deciding whether to call a data source at al
 |---|---|
 | The user asks to refresh | Query. |
 | No carried data | Query. |
-| Carried data fully covers the ask and is recent enough | Answer from it and say how old it is. |
+| Carried data fully covers the ask and is recent enough | Answer from it, quoting stored values with `read_result_rows`, and say how old it is. |
 | Carried data covers part of the ask | Query for the whole ask. |
 | An entity or metric is missing and has no safe default | Ask one question. |
 | Only the presentation changes | Rebuild the charts once. |
@@ -61,7 +65,7 @@ The first job on a data question is deciding whether to call a data source at al
 | Job | Reactive | Deep | One function or two |
 |---|---|---|---|
 | Source routing rules | Rendered into the prompt | Rendered into the orchestrator prompt | One. Both prompts call the same rendering function. |
-| Memory and the previous turn's entities | `prepare_memory()` | Reuses `prepare_memory()` | One. A deep follow-up to a reactive turn must see the same conversation. |
+| Memory and the previous turn's entities | `prepare_memory()` | Reuses `prepare_memory()` | One. A deep follow-up to a reactive turn must see the same memory. |
 | Charts from a turn's file tables | Reactive assembly | Was its own exit code, now calls reactive assembly | Two, until the deck bug made it one. |
 | Held data from earlier turns | `[Carried data]` block | Held-data manifest | Two. |
 | Rebuild with a bare chart type, such as "make it a bar" | Redraws every chart shown | Refuses when several are shown, and lists them | Two. The sources do not say whether the difference is intended. |
@@ -121,15 +125,7 @@ Sharing has a cost too. One function spreads a bug to both modes as readily as i
 
 ## Clarifications in reactive mode
 
-Reactive mode mostly leaves clarifications to the prompt. The shared `clarification` rule block covers a missing entity or metric. One middleware adds a single code rule:
-
-```text
-ClarificationGuardMiddleware
-  if the previous turn already asked the user a question,
-  tell the model to pick a default and say which one it picked
-```
-
-That guard enforces "never two questions in a row." It does not decide whether this turn should ask. The prompt and the model still decide that. Deep mode spreads the same decision over the gate, the source clients and the report checks, and [Step 8b](step-8b-clarifications.md) covers all four kinds.
+Reactive mode leaves clarifications to the prompt. The shared `clarification` rule block covers a missing entity or metric, and the model decides whether this turn should ask. The one piece of code involved is in turn start: when a turn clears the transcript, it keeps a turn that asked a clarifying question, so the user's answer arrives with the question still in view ([Capstone 3](capstone-3-pull-dont-push.md#3-fewer-middlewares-each-with-one-job)). The first version also had a guard middleware that stopped the model asking twice in a row. Capstone 3 keeps four guards and that guard isn't one of them, so "never two questions in a row" now rests on the prompt, and only replays or evals show whether it holds. Deep mode spreads the same decision over the gate, the source clients and the report checks, and [Step 8b](step-8b-clarifications.md) covers all four kinds.
 
 ## Source elicitation in reactive { #source-elicitation-in-reactive }
 
