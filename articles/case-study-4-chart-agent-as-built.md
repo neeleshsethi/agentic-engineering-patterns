@@ -59,7 +59,7 @@ The design said "a strong model". The build had to pick one per job, and write d
 | Generate the chart | 7–73 s | Wrote the full chart payload, every row included |
 | Write the insight | 4–9 s | Wrote one sentence about the chart |
 
-**What broke.** Users asking for a table of 70-odd territories waited over a minute for something they could have read from the source answer. The generate time tracked the number of rows, not how hard the chart was:
+**What broke.** Users asking for a table of 70-odd territories waited over a minute for something they could have read from the source answer. The generate time followed the size of the output:
 
 | Output | Generate time |
 | --- | --- |
@@ -67,7 +67,9 @@ The design said "a strong model". The build had to pick one per job, and write d
 | A 91-territory table | 65 s |
 | One metrics card | 7 s |
 
-The arithmetic explains it. A model writes output at roughly 120 tokens a second. A 74-row table is about 8,800 output tokens (73 s × 120 tokens/s), and almost all of those tokens are data the model copied from its own prompt. Output tokens are the slow part of a model call, and we were spending them on copying.
+The arithmetic explains it. At a typical output speed of about 120 tokens a second, 73 s of generating is roughly 8,800 output tokens. That figure is an estimate from the time, since the calls' token counts weren't logged here. Almost all of those tokens were data the model copied from its own prompt. Output tokens are the slow part of a model call, and we were spending them on copying. The two tables don't line up exactly (91 rows took less time than 74), so row count isn't the whole story. Both still sit about ten times above the one-card output.
+
+To find this in your own agent, log each model call's duration next to its output token count and sort by duration. When the slowest calls are also the ones with the most output, the model is typing. When output is small and the time is still long, it is thinking or waiting on something else.
 
 Step through one table request in each engine:
 
@@ -81,7 +83,7 @@ Step through one table request in each engine:
     <div class="scrubber-step">
       <span class="scrubber-time">Old · generate call</span>
       <div class="scrubber-caption">The model writes the whole payload. Every one of the 74 rows passes through its output, one token at a time.</div>
-      <pre class="scrubber-item">call 2: {"rows": [["North-01", 412300], ["North-02", 398100], … 74 rows]}
+      <pre class="scrubber-item">call 2: {"rows": [["North-01", 412300, …], ["North-02", 398100, …], … 74 rows]}
 ≈ 8,800 output tokens at ≈ 120 tokens/s   <span class="bad">73 s, spent copying</span></pre>
     </div>
     <div class="scrubber-step">
@@ -107,8 +109,8 @@ code: bind t4.1 → build the card → commit with an id and version</pre>
     </div>
     <div class="scrubber-step">
       <span class="scrubber-time">New · in the browser</span>
-      <div class="scrubber-caption">The card draws 200 rows a page. All rows still travel to the browser, so sort, filter and copy see the whole table.</div>
-      <pre class="scrubber-item">rows bound when served   sort: NET_SALES desc   page 1 of 1   <span class="ok">← no row passed through a prompt</span></pre>
+      <div class="scrubber-caption">The card draws 200 rows a page. All rows still travel to the browser, so sort and filter see the whole table.</div>
+      <pre class="scrubber-item">rows bound when served   sort: NET_SALES desc   page 1 of 1   <span class="ok">← no row passed through the model's output</span></pre>
     </div>
   </div>
 </div>
@@ -139,7 +141,7 @@ A few of these need more than one line.
 | `columns` | Columns to show, in order, only when the user named them | Each must exist |
 | `sort_by`, `descending` | The *first* sort, only when the user asked for an order | Column must exist |
 | `money`, `currency`, `percent`, `decimals` | Formatting for columns the user or source named | Columns exist; currency is three capitals; decimals 0–6 |
-| `bars` | In-cell bars on measure columns (on by default) | — |
+| `bars` | In-cell bars on measure columns (on by default) | Nothing to check |
 
 A bad argument returns `ok: false` with the reason, such as the table's real column names, and nothing is saved. The card also serves as the **fallback**: when `save_chart` fails its checks twice, the second save stores a table card with a footnote saying why, so the user still gets every row, built in code.
 
@@ -149,11 +151,9 @@ A bad argument returns `ok: false` with the reason, such as the table's real col
 
 **Fix 8 makes saves idempotent.** When the model saves a chart identical to one already saved this turn (same code, same tables), the tool returns the earlier card with `same_as_earlier_save: true` and skips the checks and the browser render.
 
-**What it costs.** The model no longer sees the numbers it charts, so it designs from column names, a profile or a page it asked for. A chart that needs a reading of the data costs a `read_result_rows` or `run_python` call first. Large tables still cost the *browser*: each drawn row is about 70 KB of page, and drawing all 457,943 rows of one table froze Chrome at about 10 GB. That is why the card draws 200 rows a page and keeps copy-out (CSV, TSV, Markdown) to 10,000 rows. And the faster path is fast only if the model takes it: a model that writes a long D3 script for a table the user only wanted to read is back to slow. The scores watch for that.
+**What it costs.** The model no longer sees the numbers it charts, so it designs from column names, a profile or a page it asked for. A chart that needs a reading of the data costs a `read_result_rows` or `run_python` call first. Large tables still cost the *browser*: each drawn row is about 70 KB of page, and drawing all of one table's rows, about 460,000, froze Chrome at about 10 GB. That is why the card draws 200 rows a page and keeps copy-out (CSV, TSV, Markdown) to 10,000 rows. And the faster path is fast only if the model takes it: a model that writes a long D3 script for a table the user only wanted to read is back to slow. No score watches for that yet, which is why re-measuring is still open.
 
-**Names for it.** Model latency is dominated by **output tokens** (decoding); input tokens are processed in parallel and are much cheaper per token. The fix is **pass-by-reference** for data, **deterministic rendering** where nothing needs judgment, **deadline propagation** for the turn, and **idempotent writes** for repeated saves.
-
-**Principle · Explain the Number.** "The chart agent is slow" was a complaint. "Generate time scales with rows, at about 120 output tokens a second" was a diagnosis, and it pointed at the fix. Before you optimise a slow model call, find out whether it is slow because it is thinking or because it is typing.
+**Principle · Explain the Number.** "The chart agent is slow" was a complaint. "Generate time follows output size, and the output was copied rows" was a diagnosis, and it pointed at the fix. Model calls generate output one token at a time while they read input in parallel, so output is where the time goes. The new engine's time hasn't been measured yet, so the claim that the fix worked still waits on that number.
 
 ## What changed between design and build
 
@@ -517,7 +517,7 @@ When a refresh goes wrong, the path is: find the one `chart_refresh` log line (`
 - **Refresh scores and LLM judges.** Designed, not built.
 - **Chat deletion.** Confirm the delete route removes the folder prefix.
 - **Latency budget.** p50/p95 for a 4-chart turn on a replay.
-- **Re-measure the slow table turn.** The 65–73 s timings came from the old engine. Run the same request (a table of 70 to 90 territories) on the new one and record it. If a new trace is still slow, check which tool each chart model call used and how many output tokens it produced. The likely cause is `save_chart` with a long script for a table the user only wanted to read, where `save_table_card` takes one short call.
+- **Re-measure the slow table turn.** The 65–73 s timings came from the old engine. Run the 74-row and 91-row table requests on the new one and record wall time, plus the tool and output tokens of each model call. If a new trace is still slow, check which tool each chart model call used and how many output tokens it produced. The likely cause is `save_chart` with a long script for a table the user only wanted to read, where `save_table_card` takes one short call.
 
 Settled since the design: the sandbox reads and writes parquet as raw bytes (measured: two 200,000-row tables joined into a 4 MB output in about 12 s, one run); a pin follows a chart's newest version and never moves back; charts draw their own filter dropdowns, and old pinned cards stay on the old renderer.
 
