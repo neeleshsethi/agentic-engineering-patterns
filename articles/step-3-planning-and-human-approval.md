@@ -4,19 +4,15 @@ summary: "A follow-up that never touched the plan came back carrying last topic'
 
 # Step 3 · Planning and human approval
 
-> **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Never Block on the Human, Model the Domain, Make Operations Idempotent, Sequence work into verifiable units
+> **Design question:** [Where does the human come in?](ch2-designing-a-deep-agent.md#where-the-human-comes-in) · **Principles:** Never Block on the Human, Make Operations Idempotent, Model the Domain
 
 A user asked a follow-up question. The agent answered it directly, without drafting a new plan, which was correct. Later the conversation showed the previous topic's plan as the current plan.
 
 The plan lived in a state channel that keeps its last value until something overwrites it. The follow-up turn never wrote a new plan, so the channel still held the old one. At the end of every turn we saved the plan to that turn's record. The old plan got stamped onto a turn it had nothing to do with, and later came back looking current.
 
-An approval gate does not run on every turn, and that is the small thing that bit us. **Anything you save about the plan has to know which turn created the plan.** This page builds the gate, and the fix for this bug sits in [the section on turns that skip it](#a-plan-that-outlives-its-turn).
-
-This chapter builds the planning gate: the model drafts a plan, the human approves or refines it, and only then does execution begin. That one design choice changes the topology of the system. The run can no longer live inside one HTTP request.
+The approval gate does not run on every turn, so **anything you save about the plan has to know which turn created it.** This page builds the gate: the model drafts a plan, the human approves or refines it, and only then does execution begin. Once the run waits for a person, it can no longer live inside one HTTP request. The fix for the bug is in [the section on turns that skip the gate](#a-plan-that-outlives-its-turn).
 
 > Terms below ([`interrupt()`](glossary.md#interrupt), [checkpoint](glossary.md#checkpoint), [gate](glossary.md#gate), [lease](glossary.md#lease), [replica](glossary.md#replica)) are defined once in the [Glossary](glossary.md).
-
-Some agent actions are expensive, slow, or irreversible. A research plan that hits external APIs, runs database queries, or spends real money should be shown to a human *before* it executes, not after.
 
 The running example is a retail commercial-analytics agent: it plans a set of data-retrieval steps, a human approves or refines the plan, and only then does it query anything. The identifiers are generic (`BRAND_A`, `SOURCE_A`, `query_source`), but the shape applies to any agent with a costly execute phase.
 
@@ -34,7 +30,7 @@ Here is the shape of the whole system this chapter builds:
  Agent plans              Agent calls submit_plan tool
  (internally,                      │
   never shown)            Tool calls interrupt()
-    │                     Graph PAUSES — plan shown to human
+    │                     Graph PAUSES: plan shown to human
     ▼                              │
  Agent executes           Human: APPROVE or REFINE?
  (you can't stop it)               │
@@ -54,16 +50,6 @@ Here is the shape of the whole system this chapter builds:
 
 The `submit_plan` **tool** is the bridge between the agent and the human. The agent calls the tool. The tool pauses everything and shows the human the plan. When the human decides, the tool gets the decision back and **tells the agent what to do next** via a ToolMessage. The agent never talks to the human directly.
 
-## Start With The Naive Version
-
-Before any approval machinery, the baseline agent is one straight line:
-
-```text
-user question -> LLM plans (internal, never shown) -> agent executes -> answer
-```
-
-Everything happens in one HTTP request, one graph invocation, one stream. The LLM might plan correctly. The problem is trust and cost. If the model misread the question, you want to catch it before three source calls run, not after. So you want to show the plan first, and wait.
-
 ## Where the human approves
 
 The standard name for this is **human-in-the-loop** approval. There are three places to put it:
@@ -74,13 +60,11 @@ The standard name for this is **human-in-the-loop** approval. There are three pl
 | Approve each tool call | The human approves calls, not a plan. A plan with four source queries asks four times, and no prompt shows the whole plan. |
 | One plan-level gate: a `submit_plan` tool that pauses the run (chosen) | One approval covers the whole plan. You build the plan projection, the state machine and the resume path on this page. |
 
-Deep Agents ships the second option. Its `interrupt_on` setting names the tools that need approval, and each paused call can be approved, edited, rejected or answered. Calls that need approval in the same step are batched into one interrupt, and a checkpointer is required, for the same reason this page needs one. It fits tools whose individual calls are risky. Our risk was the plan as a whole: spending money on the wrong research. So the gate sits on the plan.
+Deep Agents ships the second option. Its `interrupt_on` setting names the tools that need approval, and each paused call can be approved, edited or rejected. Calls that need approval in the same step are batched into one interrupt, and a checkpointer is required, for the same reason this page needs one. It fits tools whose individual calls are risky. Our risk was the plan as a whole: spending money on the wrong research. So the gate sits on the plan.
 
-**Principle · Never Block on the Human.** Stop only where the requirement demands. One gate before the expensive part, and no process waiting while the human reads.
+## The pause primitive: `interrupt()`
 
-## The One Primitive: `interrupt()`
-
-LangGraph gives you exactly one primitive for pausing a graph and waiting for a human: `interrupt()`. It serializes the current graph state to the checkpointer and raises a special exception the runner catches. The HTTP response returns with whatever has streamed so far. The graph is frozen in durable storage, waiting.
+LangGraph's dynamic primitive for pausing a graph to wait for a human is `interrupt()`. It serializes the current graph state to the checkpointer and raises a special exception the runner catches. The HTTP response returns with whatever has streamed so far. The graph is frozen in durable storage, waiting.
 
 ```python
 from langgraph.types import interrupt, Command
@@ -101,7 +85,7 @@ The frontend renders the plan, the user clicks approve or asks for a change, and
 {"type": "refine", "feedback": "add a competitive analysis step"}
 ```
 
-LangGraph finds the paused graph in the [checkpoint](glossary.md#checkpoint), re-runs the node, and delivers the decision as the return value of `interrupt()`. In tests or an interim synchronous path, you may see this as `Command(resume=...)`. In the production approve path, the API writes the resume decision into the checkpoint first, queues work, and a worker later resumes with no graph input. Everything else in this article is built on top of that same pause/resume primitive.
+LangGraph finds the paused graph in the [checkpoint](glossary.md#checkpoint), re-runs the node, and delivers the decision as the return value of `interrupt()`. In tests you pass it as `Command(resume=...)`. In production the two decisions resume in different places. A refine resumes inside the API request, because the work after it is short: the agent edits its todos and pauses again. An approve starts the expensive research, so the API writes the resume decision into the checkpoint, queues the work and returns, and a worker later resumes with no graph input.
 
 ```mermaid
 sequenceDiagram
@@ -122,6 +106,8 @@ sequenceDiagram
 
 Between the two requests, **nothing is running**. The plan lives in the checkpoint, and any [replica](glossary.md#replica) can pick it up.
 
+**Principle · Never Block on the Human.** Stop only where the requirement demands. One gate before the expensive part, and no process waiting while the human reads.
+
 ## The Idempotency Rule You Cannot Ignore
 
 When a graph resumes, LangGraph re-runs the current node **from the beginning**, not from the `interrupt()` line. Everything before `interrupt()` runs again, on every resume.
@@ -132,7 +118,7 @@ def submit_plan(plan, thread_id):
     return interrupt({...})
 ```
 
-Refine the plan twice and that notification fires three times: once on the initial proposal, once per resume. This is the single most common bug in resumable graphs. The fix is one of two things: move side effects to *after* `interrupt()`, or make them idempotent (check whether the work was already done before doing it).
+Each pause sends it twice: once when the plan is proposed, and again when the human answers and the node re-runs from the top. Two refines and an approve send six notifications. The fix is one of two things: move side effects to *after* `interrupt()`, or make them idempotent (check whether the work was already done before doing it).
 
 It follows that all code before `interrupt()` must be a pure, deterministic function of durable state. If it computes the plan, that computation has to produce the identical plan every time it re-runs. That requirement drives the design in the rest of this article.
 
@@ -190,13 +176,15 @@ interrupt({
     "plan_id": plan.plan_id,             # which logical plan
     "thread_id": thread_id,              # which thread
     "owner_id": owner_id,                # who proposed it
-    "interrupt_id": str(uuid.uuid4()),   # which exact interrupt
+    "interrupt_id": f"{plan.plan_id}:{plan.modification_count}",  # which exact pause
 })
 ```
 
 If the human cannot make an informed decision from the payload, they approve blindly. And if the code cannot identify *which exact pause* the human approved, a stale browser tab can approve a revision that no longer exists.
 
-`plan_id` and `interrupt_id` do different jobs. `plan_id` names the logical plan and may stay stable across refinements. `interrupt_id` is minted for each pause, so it is the stronger stale-tab guard.
+`plan_id` and `interrupt_id` do different jobs. `plan_id` names the logical plan and may stay stable across refinements. `interrupt_id` is new for each pause, so it is the stronger stale-tab guard.
+
+Don't mint `interrupt_id` with `uuid4()` here. The payload is built before `interrupt()`, so that line runs again on resume and produces an id the browser never saw. The approve check still passes, because it compares against the payload stored in the checkpoint, but any code that reads the id from the re-run gets the wrong one. Deriving it from the plan id and the revision count gives the same id on every re-run and a new one for every revision.
 
 On the approve endpoint, read the payload back from the checkpointer and validate it *before* resuming:
 
@@ -230,52 +218,37 @@ def submit_plan(plan: Plan) -> str:
         continue
 ```
 
-The problem is the marked line. Applying "add a competitive analysis step" means interpreting prose and rewriting research steps, which is LLM work. But you are inside a tool: plain Python, mid-way through the agent's own graph. To regenerate the plan you would make a *separate, out-of-band* LLM call to a second model that does not share the agent's system prompt, tools, or conversation. Now two different models author the plan. Formats drift, context is lost, and the plan the human finally approves was never seen whole by the agent that will execute it.
+The marked line breaks the rule from the previous section. It is an LLM call inside the node, and on resume LangGraph re-runs the node from the top. Each earlier `interrupt()` returns its stored answer, but every refine round's LLM call runs again. When the human finally approves, the plan is regenerated by a model that may not write the same plan twice, so the plan that executes is not guaranteed to be the one the human approved.
+
+The call has a second problem. Applying "add a competitive analysis step" means interpreting prose and rewriting research steps, which is LLM work, but the tool is plain Python. The call it makes goes to a model that does not share the agent's system prompt, tools or conversation. The plan the human approves was then written by something other than the agent that will execute it.
 
 ## Refine Is The Agent Loop
 
-The fix is structural. The tool never applies feedback. It hands the feedback back to the agent as its tool result, and the "loop" becomes the agent's own loop. Each `submit_plan` call interrupts exactly once and returns.
+The tool should never apply feedback. It hands the feedback back to the agent as its tool result, and the "loop" becomes the agent's own loop. Each `submit_plan` call interrupts exactly once and returns.
 
-Here is who does what at each step of a refine round:
+Here is one refine round:
 
-```text
-┌─────────┐         ┌──────────┐         ┌──────────┐         ┌──────────┐
-│ Browser │         │   API    │         │  Agent   │         │  Tool    │
-│ (Human) │         │          │         │  (LLM)   │         │submit_plan│
-└────┬────┘         └────┬─────┘         └────┬─────┘         └────┬─────┘
-     │                   │                    │                    │
-     │  "Add a competitor │                    │                    │
-     │   analysis step"  │                    │                    │
-     │──────────────────▶│                    │                    │
-     │                   │  resume graph      │                    │
-     │                   │  with feedback ───▶│                    │
-     │                   │                    │  calls submit_plan │
-     │                   │                    │───────────────────▶│
-     │                   │                    │                    │
-     │                   │                    │  ToolMessage:      │
-     │                   │                    │  "user wants       │
-     │                   │                    │   changes — update │
-     │                   │                    │   todos, then call │
-     │                   │                    │   submit_plan"     │
-     │                   │                    │◀───────────────────│
-     │                   │                    │                    │
-     │                   │                    │  edits its own     │
-     │                   │                    │  todo steps  ◀─── │ (Agent work)
-     │                   │                    │                    │
-     │                   │                    │  calls submit_plan │
-     │                   │                    │  again ───────────▶│
-     │                   │                    │                    │
-     │                   │  interrupt() ◀─────────────────────────│
-     │  new plan + gate  │                    │                    │
-     │◀──────────────────│                    │                    │
-     │                   │                    │                    │
+```mermaid
+sequenceDiagram
+    participant U as Browser
+    participant A as API
+    participant G as Agent (LLM)
+    participant T as submit_plan tool
+    U->>A: refine: "Add a competitor analysis step"
+    A->>T: resume the graph with the feedback
+    Note over T: node re-runs, interrupt() returns the feedback
+    T->>G: ToolMessage: user wants changes, update todos, call submit_plan again
+    Note over G: edits its own todos
+    G->>T: calls submit_plan again
+    T->>A: interrupt() with the new plan
+    A-->>U: new plan and approve button
 ```
 
-The `submit_plan` tool is a messenger, not an editor. It passes the human's feedback to the agent as a tool result and pauses again. The agent is the one that reads the feedback and rewrites the plan steps. The tool never touches the plan content itself.
+The `submit_plan` tool carries messages and never edits. Going in, it takes the plan to the human through `interrupt()`. Coming back, it gives the agent the human's decision as a ToolMessage. Each refine round is one full trip: a new tool call, a new `interrupt()`, a new HTTP request.
 
 ```python
 def submit_plan(title, scope, runtime) -> Command:
-    plan = project_plan(runtime.state.get("todos"))   # from the agent's own todos
+    plan = project_plan(runtime.state)                 # pure: built from the agent's todos
     decision = interrupt({"plan": plan.model_dump()})  # ONE interrupt, no loop
 
     if decision["type"] == "approve":
@@ -287,7 +260,7 @@ def submit_plan(title, scope, runtime) -> Command:
             "messages": [ToolMessage("Plan approved and locked. Execute the steps now.")],
         })
 
-    # refine: DON'T touch the plan — route the feedback back to the agent
+    # refine: DON'T touch the plan; route the feedback back to the agent
     bumped = plan.model_copy(update={"modification_count": plan.modification_count + 1})
     return Command(update={
         "plan": bumped.model_dump(),
@@ -297,66 +270,18 @@ def submit_plan(title, scope, runtime) -> Command:
     })
 ```
 
-Here are both outcomes, approve and refine, with what the tool returns to the agent each time:
-
-```text
-                    AGENT calls submit_plan tool
-                              │
-                              ▼
-                    Tool builds plan from todos
-                    Tool calls interrupt()
-                    ┌─────────────────────────────┐
-                    │  GRAPH PAUSES               │
-                    │  HTTP request ends          │
-                    │  Plan shown in browser      │
-                    └─────────────────────────────┘
-                              │
-              ┌───────────────┴────────────────────┐
-              │ Human clicks APPROVE                │ Human sends REFINE feedback
-              ▼                                     ▼
-    Worker resumes graph                  API resumes graph
-    interrupt() returns:                  interrupt() returns:
-    {"type": "approve"}                   {"type": "refine",
-                                           "feedback": "add X step"}
-              │                                     │
-              ▼                                     ▼
-    Tool returns ToolMessage:             Tool returns ToolMessage:
-    ┌────────────────────────┐            ┌────────────────────────────────┐
-    │ "Plan approved and     │            │ "User requested changes: add X │
-    │  locked. Execute the   │            │  step. Update the todo list,   │
-    │  research steps now."  │            │  then call submit_plan again." │
-    └────────────────────────┘            └────────────────────────────────┘
-              │                                     │
-              ▼                                     ▼
-    AGENT reads ToolMessage               AGENT reads ToolMessage
-    → runs query_source,                  → edits its own todo steps
-      query_market_data, etc.               → calls submit_plan again
-    → writes report                       → back to interrupt() ↑
-```
-
-The tool carries messages in both directions. Going in, it carries the plan to the human via `interrupt()`. Coming back, it tells the agent what the human decided in a ToolMessage.
-
-Each refine round is one full trip: a new tool call, a new `interrupt()`, a new HTTP request. The tool stays dumb; the agent stays the sole author of the plan. The human's feedback reaches the agent as conversational input, never as a direct edit the code performs.
-
 ## The Plan Is A Read-Only Projection
 
 The refine design has a prerequisite that also solves the idempotency problem: the agent never writes a `Plan` object directly. It writes plain todo items (natural-language steps with routing tags in their text), and the typed `Plan` is *derived* from those todos by a pure function every time it is needed.
 
-```python
-def submit_plan(title, scope, runtime) -> Command:
-    todos = runtime.state.get("todos") or []
-    plan = project_plan(todos, thread_id=thread_id, prior=prior)   # pure: same in, same out
-    ...
-```
-
 Two payoffs:
 
 - **The agent cannot corrupt the plan.** It can only write inconsistent todos; the projection is a sanitizing layer between raw model output and the typed structure the frontend receives. A malformed routing tag fails soft: the raw text stays visible in the step title, and the routing field is left unset for the executor to skip.
-- **Resume is safe by construction.** Because `project_plan` is pure and the plan id is derived deterministically from the thread, re-running `submit_plan` on every resume rebuilds the bit-for-bit identical plan. A random id or a timestamp here would fork a different plan on each resume and break the `plan_id` validation above.
+- **Resume is safe by construction.** Because `project_plan` is pure and the plan id is derived from the thread and its cycle (`plan-{thread}-{cycle}`), re-running `submit_plan` on every resume rebuilds the bit-for-bit identical plan. A random id or a timestamp here would fork a different plan on each resume and break the `plan_id` validation above.
 
 So a refine round means the agent edits its todos, calls `submit_plan` again, and the projection produces the revised plan automatically. There is no plan object being mutated in place.
 
-The todo list is Deep Agents' own planning tool, `write_todos`. Deep Agents treats the list as the plan. This design treats it as raw input and **derives** the plan from it, which is the same move as a read model in event sourcing: the stored facts are the todos, and the plan is a view computed from them.
+The todo list is Deep Agents' own planning tool, `write_todos`. Deep Agents treats the list as the plan. This design treats it as raw input and **derives** the plan from it. The todos are the stored facts, and the plan is a view computed from them.
 
 ## The Gate Does Not Run On Every Turn
 
@@ -379,7 +304,7 @@ That workflow should run only when the conversation needs a new approved plan. I
 
 A locked plan keeps its `plan_id`, step ids, and carried evidence attached to the same cycle. Re-opening the gate for a source-elicitation reply would mint a new `plan_id`, orphan already-fetched results from the current cycle, and ask the human to approve the same question twice.
 
-The rule is simple enough to review: clarification about the user's intended entity or metric happens before planning; source ambiguity can ride the plan gate; once a plan is locked, only a genuinely new question reopens planning.
+The rule fits in one sentence. Clarify the user's entity or metric before planning, let source ambiguity ride the plan gate, and once a plan is locked, reopen planning only for a genuinely new question.
 
 ## A plan that outlives its turn
 
@@ -388,7 +313,7 @@ Most turns skip the gate, and that is where the opening bug lived. The `plan` ch
 There are two ways to fix it:
 
 - **Clear the plan channel on every turn that skips the gate.** That breaks the turns that should keep the locked plan: an extension or a source-elicitation reply runs under the current plan.
-- **Record which turn minted the plan.** Stamp `plan.minted_run_id = deep_run_id` when the plan is created, and save the plan only when that id matches the current turn's run id. Fail open when either is missing. This is the fix we shipped.
+- **Record which turn minted the plan.** Stamp `plan.minted_run_id = deep_run_id` when the plan is created, and save the plan only when that id matches the current turn's run id. If either id is missing, save the plan as before, so a missing id can only bring back the old behavior and never drops a plan the turn really made. This is the fix we shipped.
 
 ```python
 minted = plan.minted_run_id if plan else None
@@ -400,25 +325,22 @@ if plan and (minted is None or deep_run_id is None or minted == deep_run_id):
 
 ## The State Machine Lives In Code
 
-The plan has a lifecycle, and code owns every transition, not the model:
+The plan has a lifecycle, and code makes every transition:
 
 ```text
-DRAFT --(interrupt: human sees plan)--> DRAFT (modification_count++)   [refine]
+DRAFT --(refine)--> DRAFT (modification_count + 1)
       --(approve)--> LOCKED --> EXECUTING --> COMPLETE
 ```
 
-- **DRAFT** can be modified, cannot be executed.
-- **LOCKED** cannot be modified, can be executed.
-- **EXECUTING** is guarded against a second concurrent run.
-- **COMPLETE** is terminal.
+The model writes plan content, and only through its todos while the plan is a draft. Only the approve branch, in code, sets `locked`. Prompting the model to enforce this ("only proceed if the plan is approved") would put a state decision in the one place that cannot guarantee it.
 
-The model only ever writes plan *content*, and only in DRAFT. The `locked` transition happens in code on approve, via `model_copy`. The model cannot accidentally lock or unlock a plan, and it cannot execute an unlocked one, because the gate structurally blocks continuation until the human resumes. If you try to prompt the model into enforcing this ("only proceed if the plan is approved"), you have put a state decision in the one place that cannot guarantee it.
+One gap remains. After a refine, the agent holds the human's feedback and its retrieval tools are still in the request. Only the line "Do not retrieve anything yet" in the tool result stops it from querying before it resubmits. The gate guarantees the human sees a plan before the first query of a cycle, not before every query. If that gap matters for your tools, take them out of the request until the plan is locked; [Step 8](step-8-orchestrator-prompt.md) shows middleware that removes tools from the request.
 
 ## Concurrency: One Resume At A Time
 
 Imagine a user opens the plan approval screen in two browser tabs. Both show the same plan. Both have an "Approve" button. If they click approve in tab A and then again in tab B half a second later, two HTTP requests hit your server at almost the same moment, both trying to resume the same graph thread.
 
-LangGraph does not support two runs on the same thread at once. If both requests succeed, the graph executes the research plan twice in parallel, each writing to the same checkpoint. Whichever finishes last wins and overwrites the other's work. The user gets one result, one run's state is silently lost, and nothing logs an error.
+Without a guard, both requests resume the same checkpoint and the research plan executes twice in parallel, each run writing to the same thread. The last writer's checkpoint wins and the other run's work drops out of state. Unless your checkpointer rejects the second writer, neither request fails, so nothing reports it.
 
 The fix is a **claim**: before resuming, write a small record to the database that says "I own this thread right now." The write is conditional: it only succeeds if no one else already holds the claim. The second request races to write the same record, loses the race, and gets a `409 Conflict` back. Exactly one resume proceeds.
 
@@ -451,7 +373,7 @@ Each step is runnable and testable before the next:
 7. Add the concurrency claim or worker lock. Two simultaneous approves -> one queued run, one conflict or safe duplicate.
 ```
 
-The hardest step is 5: idempotency and stale-state bugs both surface there. Run the approve endpoint twice on the same payload and confirm the second call is a 409 or a safe no-op.
+Step 5 is where stale-tab bugs show up. Refine once, approve from a tab that still shows the first revision, and confirm a 409. Step 7 is where double execution shows up. Send two approves at once and confirm only one run is queued.
 
 Once a plan is locked, the run itself has to survive worker crashes and reconnects. [Step 7 · Queue and worker execution](./step-7-queue-and-worker-execution.md) covers that.
 
@@ -465,6 +387,7 @@ Once a plan is locked, the run itself has to survive worker crashes and reconnec
 - Keep every status transition and concurrency check in code, not in the prompt
 - Validate `plan_id` and `interrupt_id` before staging the resume decision, to reject stale-tab approvals
 - In the production path, stage approval in the checkpoint, queue work, and let the worker resume with no input
+- Stamp the plan with the run that minted it, and save it onto a turn's record only when that turn made it
 
 ---
 
@@ -474,6 +397,7 @@ Once a plan is locked, the run itself has to survive worker crashes and reconnec
     - Why everything before `interrupt()` must be deterministic or idempotent
     - Why the interrupt payload must contain both human-readable plan data and machine-checkable validation data
     - Why refine belongs in the agent loop, not inside the tool function
+    - Why a plan that outlives its turn must record which turn minted it
 
 ??? question "Try this"
     **A teammate wants to call the LLM from inside `submit_plan()` when the human asks for a refinement. Why is that the wrong boundary?**
