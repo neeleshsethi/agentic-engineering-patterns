@@ -136,6 +136,45 @@ Refine the plan twice and that notification fires three times: once on the initi
 
 It follows that all code before `interrupt()` must be a pure, deterministic function of durable state. If it computes the plan, that computation has to produce the identical plan every time it re-runs. That requirement drives the design in the rest of this article.
 
+??? tip "New to this? Pure functions and side effects"
+
+    A **pure function** gives the same output for the same input every time, and changes nothing outside itself. That means two rules:
+
+    - **Same in, same out.** It does not read the clock, a database, a global variable or a random number.
+    - **No side effects.** A side effect is anything a function changes outside its own return value: writing a file, calling an API, sending a message, or changing an argument it was passed.
+
+    It matters here because LangGraph re-runs everything before `interrupt()` on every resume. A pure function re-run builds the identical plan. An impure one builds a plan with a new id each time, or sends the same notification again.
+
+    === "Python"
+
+        ```python
+        import hashlib, uuid
+
+        # Impure: a new id on every call, so every resume builds a "different" plan
+        def make_plan_id_impure(thread_id):
+            return str(uuid.uuid4())
+
+        # Pure: same thread and cycle in, same id out
+        def make_plan_id(thread_id: str, cycle: int) -> str:
+            return hashlib.sha256(f"{thread_id}:{cycle}".encode()).hexdigest()[:16]
+        ```
+
+    === "JavaScript"
+
+        ```javascript
+        import { createHash, randomUUID } from "node:crypto";
+
+        // Impure: a new id on every call, so every resume builds a "different" plan
+        function makePlanIdImpure(threadId) {
+          return randomUUID();
+        }
+
+        // Pure: same thread and cycle in, same id out
+        function makePlanId(threadId, cycle) {
+          return createHash("sha256").update(`${threadId}:${cycle}`).digest("hex").slice(0, 16);
+        }
+        ```
+
 **Principle · Make Operations Idempotent.** Ask "what if this runs twice?" Before `interrupt()`, the answer is "it does, on every resume", so everything there has to converge on the same result.
 
 ## Designing The Interrupt Payload
