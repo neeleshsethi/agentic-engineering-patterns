@@ -23,15 +23,13 @@ That is one of four architecture mistakes on this page. All four came from the s
 | Evals | Grade the routing decision | Right route, wrong answer, passing score | A score on an internal step can't see what the user sees. |
 | Autonomy | Keep the model on a short leash with source data | Safe, but not autonomous enough | A restriction is tuned to the model you had on the day. |
 
-The safe mental model is:
-
-> **Put an index in the prompt and the content behind a tool. Let code own the numbers. Then give the model as much freedom as code can check.**
+The four fixes share one rule. The prompt holds an index and the content sits behind a tool, code owns the numbers, and the model gets as much freedom as code can check.
 
 Each section goes in the same order: the mistake, the options, what we chose and what it cost, the technique's standard name, and the principle behind the call. The names come from [LangChain's guide to context engineering in Deep Agents](https://docs.langchain.com/oss/python/deepagents/context-engineering), which ships several of these techniques as defaults, so each section says where we kept the default and where we changed it.
 
 > **Design question:** [How much should the model see?](ch2-designing-a-deep-agent.md#how-much-the-model-sees) · **Principles:** Boundary Discipline, Redesign From First Principles, Guard the Context Window, Test Behavior, Not Implementation, Prove It Works
 
-[Capstone 1](capstone-1-nine-silent-failures.md) was about infrastructure that returned `200 OK` while the run went wrong. This page moves up a layer, to design. Two names recur below. A **table ref** such as `t1.1` means "the first table from turn 1", and a **chart id** such as `c1` means "the first chart in the chat". Code assigns both, and the model uses them to point at things.
+[Capstone 1](capstone-1-nine-silent-failures.md) was about assumptions at the boundaries around the model: state, locks, streams and storage. This page moves up a layer, to what the model is given and what it is allowed to do. Two names recur below. A **table ref** such as `t1.1` means "the first table from turn 1", and a **chart id** such as `c1` means "the first chart in the chat". Code assigns both, and the model uses them to point at things.
 
 ## 1 · Files: the conversion that ran out of memory
 
@@ -66,11 +64,11 @@ The model never sees the file. It sees a catalog of the files in the chat:
 
 ```text
 [Files]
-a1b2c3d4  Q3_ChannelReview.pptx   PowerPoint, 20 slides   (new this turn)
+a1b2c3d4  Q3_Review.pptx          PowerPoint, 20 slides   (new this turn)
 e5f6a7b8  sales_2025.xlsx          Excel, 3 sheets         (attached earlier)
 ```
 
-and asks for parts by name with `read_attachment(id, "slide:12")`. The tool returns a short note of what was read and what wasn't, and the full rows go into the agent's state, where charts and citations pick them up.
+and asks for parts by name with `read_attachment(id, "slide:12")`. The model gets the rows or text it asked for, up to a size cap, with pointer fields that say what is still unread. A typed evidence record goes into the agent's state, where charts and citations pick it up. [Case study 1](case-study-1-file-uploads.md) builds this pipeline in full.
 
 **What it costs.** The design pays these on purpose:
 
@@ -85,7 +83,7 @@ The folder option came back for one job: tool results too big for the prompt go 
 
 **Names for it.** The catalog with parts read on demand is **progressive disclosure**: the prompt carries a one-line description of everything, and full content loads only when it's needed. Deep Agents does the same for skills. It reads each skill's frontmatter at startup and loads the rest only when the skill looks relevant. The read-only path is **context offloading**. Deep Agents does it by default: a tool result over 20,000 tokens is written to the backend, and the model gets a file path and a short preview. We kept that middleware and changed three things. Offloads live in object storage per chat, so they survive later turns. Their content is reflowed to one value per line, so `grep` and line-range reads page through it cleanly. And the path is read-only, so the model can't edit its own evidence.
 
-**Principle: Boundary Discipline.** Parse raw data into your own types where it enters the system, and trust those types inside. The upload is that boundary: bytes become named parts once, and every later step reads parts. The tool is a second boundary: `read_attachment` checks that the file belongs to this chat on every read, which is why mounting the uploads lost.
+**Principle · Boundary Discipline.** Parse raw data into your own types where it enters the system, and trust those types inside. The upload is that boundary: bytes become named parts once, and every later step reads parts. The tool is a second boundary: `read_attachment` checks that the file belongs to this chat on every read, which is why mounting the uploads lost.
 
 ## 2 · Charts across turns: the window that guessed wrong
 
@@ -118,6 +116,64 @@ On turn 3 the window holds turns 3 and 2. The table behind `c1` is gone, so the 
 | Anything else | The model, sometimes | One tool call away: `read_result_rows`, `search_chat` |
 
 A **profile** is a summary of a table the model can design from: the column names and types, a few statistics per column, then the first and last rows. Ten thousand rows of monthly sales become a few dozen lines.
+
+??? tip "New to this? Building a table profile"
+    A profile keeps what you need to design a chart (column names, types, ranges, a few rows from each end) and drops the rest. The first rows alone would hide the range: here they show January only.
+
+    === "Python"
+
+        ```python
+        rows = [{"month": f"2025-{m:02d}", "account": a, "sales": m * 10 + i}
+                for m in range(1, 13) for i, a in enumerate("ABC")]
+
+        def profile(rows, ends=2):
+            cols = {}
+            for name in rows[0]:
+                values = [r[name] for r in rows]
+                cols[name] = {"type": type(values[0]).__name__,
+                              "min": min(values), "max": max(values),
+                              "distinct": len(set(values))}
+            return {"rows": len(rows), "columns": cols,
+                    "first": rows[:ends], "last": rows[-ends:]}
+
+        p = profile(rows)
+        print(p["rows"], p["columns"]["month"]["min"], p["columns"]["month"]["max"])
+        print(p["columns"]["sales"])
+        ```
+
+        This prints `36 2025-01 2025-12`, then `{'type': 'int', 'min': 10, 'max': 122, 'distinct': 36}`.
+
+    === "JavaScript"
+
+        ```javascript
+        const rows = [];
+        for (let m = 1; m <= 12; m++) {
+          ["A", "B", "C"].forEach((a, i) => {
+            rows.push({ month: `2025-${String(m).padStart(2, "0")}`, account: a, sales: m * 10 + i });
+          });
+        }
+
+        function profile(rows, ends = 2) {
+          const columns = {};
+          for (const name of Object.keys(rows[0])) {
+            const values = rows.map((r) => r[name]);
+            const sorted = [...values].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+            columns[name] = {
+              type: typeof values[0],
+              min: sorted[0],
+              max: sorted[sorted.length - 1],
+              distinct: new Set(values).size,
+            };
+          }
+          return { rows: rows.length, columns, first: rows.slice(0, ends), last: rows.slice(-ends) };
+        }
+
+        const p = profile(rows);
+        console.log(p.rows, p.columns.month.min, p.columns.month.max);
+        console.log(p.columns.sales);
+        ```
+
+        This prints `36 2025-01 2025-12`, then `{ type: 'number', min: 10, max: 122, distinct: 36 }`. JavaScript's default `sort` compares as text, so the function passes its own comparison.
 
 ```python
 def chart_context(chat: Chat, turn: int, target_charts: list[str]) -> dict:
@@ -157,9 +213,11 @@ The model never held the 10,000 rows. A saved chart stores code and no rows, and
 - **Compression.** Deep Agents compresses the conversation: when it nears 85% of the model's window, it summarizes the history and keeps the most recent part. The chart agent compresses one table at a time, when that table is over its budget. The design first sent big tables to the generic offload, which leaves a path and the first few rows. It shipped with a profile instead, because column types and ranges are what the model needs to design a chart. The first ten rows of 10,000 rows of sales show ten accounts and none of the range.
 - **Context isolation.** The chart agent is a subagent with its own context. Deep Agents' `task` tool starts a subagent in a fresh context and gets back one final report. Our chart agent's prompt is built by code from a fixed list: earlier questions and answers, the main agent's notes, this turn's tables, and the two lists. It hands back the charts that now exist.
 
-**Principle: Redesign From First Principles.** Widening the window would have bolted the new requirement onto the old design. The useful question was what we'd build if "users refer back to any turn" had been an assumption from the start. The answer split storage from the prompt. **Guard the Context Window** shaped the rest: the prompt carries refs and summaries, and the bulk stays out.
+**Principle · Redesign From First Principles.** Widening the window would have bolted the new requirement onto the old design. The useful question was what we'd build if "users refer back to any turn" had been an assumption from the start. The answer split storage from the prompt.
 
-## 3 · Evals: if routing was right and the answer was wrong, the eval was wrong
+**Principle · Guard the Context Window.** Once storage and prompt were split, the prompt could hold only what the model decides with: refs, two lists, and rows or a profile for the tables in play. The 10,000 rows stay in storage, and code fills them in when the chart is served, so the model never holds data it would only copy.
+
+## 3 · Evals: a score that graded the route, not the answer { #3-evals-if-routing-was-right-and-the-answer-was-wrong-the-eval-was-wrong }
 
 **The mistake.** Our first evaluation graded routing: which data sources the agent chose. It never ran retrieval or looked at the answer. That is cheap, and it covers a small part of the turn.
 
@@ -187,7 +245,7 @@ The scores are observe-only. They are written to the trace and never block a sav
 
 **Names for it.** Grading one step inside the agent is **component** (or trajectory) evaluation. Grading what the user got is **outcome** evaluation. Scores computed by code from the saved turn are **code-based graders**, as opposed to model judges.
 
-**Principle: Test Behavior, Not Implementation.** A test should fail when what the user sees breaks and keep passing when only the internals change. Break the answer and the routing score still passes, so it proved nothing about the answer. The route is internals. Keep routing scores as a diagnostic for finding where a failed turn went wrong, not as the grade.
+**Principle · Test Behavior, Not Implementation.** A test should fail when what the user sees breaks and keep passing when only the internals change. Break the answer and the routing score still passes, so it proved nothing about the answer. The route is internals. Keep routing scores as a diagnostic for finding where a failed turn went wrong, not as the grade.
 
 ## 4 · Autonomy: a setting you re-set as models improve
 
@@ -209,7 +267,7 @@ def pin(table_ref: str, chart_type: str) -> ChartChoice:
 
 - **It writes its own chart code.** No fixed list of types. It renders each chart at desktop and phone width (900 px and 380 px), looks at the screenshots, and fixes what it sees before saving. On edits, a mid-tier model saved 18 charts out of 18 that passed every check.
 - **It computes.** `run_python` joins tables from different turns and sources and builds new tables. One real turn drew actual volume with a projection and its confidence band.
-- **It finds what it needs.** Asked how a brand is doing against a target in an attached plan, it drew the target line in all 18 prototype runs. When the main agent left the figure out of its notes, the chart agent could search the chat for it.
+- **It finds what it needs.** Asked how a product is doing against a target in an attached plan, it drew the target line in all 18 prototype runs. When the main agent left the figure out of its notes, the chart agent could search the chat for it.
 
 Freedom like that is safe only where code can check it. The model owns the design. Code owns the data:
 
@@ -242,13 +300,13 @@ Think of autonomy as a dial with a guard at each setting:
 | Pick | Choose a table and a chart type from a list | Our code draws every chart |
 | Build | Write chart code, join and compute tables, run simulations | Every number is bound to a stored table, every computed table keeps its script and inputs, and checks run before save |
 
-**What it costs.** New charts run on a top-tier model because writing the code is the hardest step. Edits over tables the agent already has moved to a mid-tier model only after a side-by-side run: a median of 22 seconds against 41, and the same drawings. And some guarantees end up in the prompt, not in code. The footnote "Target from the brand plan; not refreshed" comes from the chart agent's instructions, so it holds only as long as the model follows them. Know which of your guarantees are code and which are prompt.
+**What it costs.** New charts run on a top-tier model because writing the code is the hardest step. Edits over tables the agent already has moved to a mid-tier model only after a side-by-side run: a median of 22 seconds against 41, and the same drawings. And some guarantees end up in the prompt, not in code. The footnote "Target from the plan; not refreshed" comes from the chart agent's instructions, so it holds only as long as the model follows them. Know which of your guarantees are code and which are prompt.
 
 **Names for it.** Running model-written code in an isolated process is **sandboxed code execution**. Deep Agents adds an `execute` tool when a sandbox backend is configured, and its guide advises writing large outputs to files. We went further. Every output comes back as a table stored with its script and inputs, so a computed number keeps its **provenance** and passes the same checks as a number from SQL.
 
-**Principle: Prove It Works.** Check the real thing. The guard and the leash both rested on a belief about how the model behaved, formed on an older model. Replaying real turns against the current model was the check. It let us delete the guard (**Subtract Before You Add**) and turn the dial up only as far as code can verify the output.
+**Principle · Prove It Works.** The guard and the leash both rested on a belief about how the model behaved, formed on an older model. Replaying real turns against the current model tested that belief. It let us delete the guard, and turn the dial up only as far as code can verify the output.
 
-## The pattern
+## The four calls side by side
 
 | Call | The mistake | What to do instead | Cost you accept | Technique · principle |
 | --- | --- | --- | --- | --- |
