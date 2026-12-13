@@ -32,7 +32,7 @@ def transitions(before: dict[str, str], after: dict[str, str]) -> Counter:
 
 **Prove It Works.** Check the real artifact, not a proxy or a self-report. One production failure looked like a weak model ignoring an output-language instruction. Language detection worked. The instruction never reached the model. What found it was opening the generation span in the trace and reading the exact prompt the model received, instead of the request span or the code that was supposed to build it. The regression test now asserts that the instruction is present at the model boundary.
 
-**Where you build it.** The [evaluation bridge](bridge-evaluation.md) teaches the minimum evaluation loop. [Case study 4](case-study-4-chart-agent-as-built.md#scores-code-observe-only-on-every-turn) applies it to the chart agent, and [Capstone 2](capstone-2-what-the-model-sees.md#3-evals-if-routing-was-right-and-the-answer-was-wrong-the-eval-was-wrong) explains why a routing score alone was the wrong target.
+**Where you build it.** The [evaluation bridge](bridge-evaluation.md) teaches the minimum evaluation loop. [Case study 4](case-study-4-chart-agent-as-built.md#scores) applies it to the chart agent, and [Capstone 2](capstone-2-what-the-model-sees.md#3-evals-if-routing-was-right-and-the-answer-was-wrong-the-eval-was-wrong) explains why a routing score alone was the wrong target.
 
 ## Do I need a deep agent at all, and what is the smallest thing that works? { #do-you-need-a-deep-agent }
 
@@ -445,7 +445,7 @@ Patching the scan would have hidden it. The first wrong decision was storing ses
 
 | Question | Decision | Principles | Built in |
 |---|---|---|---|
-| [What does "done" mean?](#what-done-means) | The user got what they asked for from retrieved rows; compare eval cases in pairs with a verdict per case | Explain the Number, Prove It Works | [Evaluation bridge](bridge-evaluation.md), [Case study 4](case-study-4-chart-agent-as-built.md#scores-code-observe-only-on-every-turn) |
+| [What does "done" mean?](#what-done-means) | The user got what they asked for from retrieved rows; compare eval cases in pairs with a verdict per case | Explain the Number, Prove It Works | [Evaluation bridge](bridge-evaluation.md), [Case study 4](case-study-4-chart-agent-as-built.md#scores) |
 | [Do I need a deep agent at all?](#do-you-need-a-deep-agent) | Reactive mode for one-pass answers; open the plan gate only for a new question; no clarification layer | Laziness Protocol | [Step 8a](step-8a-reactive-mode-prompt.md), [Step 8c](step-8c-plan-lifecycle.md), [Step 8b](step-8b-clarifications.md) |
 | [What are the nouns and states?](#nouns-and-states) | One id per concept with a stated replay behavior; a merge rule per state key; the plan state machine in code | Foundational Thinking, Model the Domain | [Step 1](step-1-state-and-checkpoints.md), [Step 4](step-4-identifiers.md), [Step 3](step-3-planning-and-human-approval.md) |
 | [Where are the boundaries?](#boundaries) | Code enforces tools and the gate; defaults are labeled, escaped data injected per call; prompts keep only judgment | Encode Lessons in Structure, Boundary Discipline | [Step 2](step-2-context-injection.md), [Step 8](step-8-orchestrator-prompt.md) |
