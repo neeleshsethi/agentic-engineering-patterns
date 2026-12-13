@@ -1,5 +1,5 @@
 ---
-summary: "What shipped after the chart-agent design: model routing, content-addressed storage, code-only scores, refresh scenario by scenario, and one real turn traced to its files."
+summary: "What shipped after the chart-agent design: model routing, why the old engine was slow and what fixed it, content-addressed storage, code-only scores, refresh scenario by scenario, and one real turn traced to its files."
 ---
 
 # Case study 4 · The chart agent, as built
@@ -48,6 +48,112 @@ The design said "a strong model". The build had to pick one per job, and write d
 | Upload table reader | Vision model, with a fallback | Reads PDF pages and images as tables. |
 
 **Principle · Explain the Number.** "Edits are cheaper" was a guess until the A/B run. The number behind the edit row says what was compared (the same edit turns on two tiers), what moved (median time, 22 s against 41 s) and what did not (18 of 18 saves passed every check, with the same drawings). The run was small and reports medians only, so it supports this routing choice and nothing broader about the two tiers. What makes it a decision is the part that did not move. [Bridge · Evaluating an agent](bridge-evaluation.md) sets the same bar for any score.
+
+## Why the old chart agent was slow
+
+**The mistake.** The old engine made three top-tier model calls per chart, and in the middle one the model **typed every row of the chart's data** as output.
+
+| Call | Time | What it did |
+| --- | --- | --- |
+| Plan the chart | 10–14 s | Picked the chart type and fields |
+| Generate the chart | 7–73 s | Wrote the full chart payload, every row included |
+| Write the insight | 4–9 s | Wrote one sentence about the chart |
+
+**What broke.** Users asking for a table of 70-odd territories waited over a minute for something they could have read from the source answer. The generate time followed the size of the output:
+
+| Output | Generate time |
+| --- | --- |
+| A 74-territory table | 73 s |
+| A 91-territory table | 65 s |
+| One metrics card | 7 s |
+
+The arithmetic explains it. At a typical output speed of about 120 tokens a second, 73 s of generating is roughly 8,800 output tokens. That figure is an estimate from the time, since the calls' token counts weren't logged here. Almost all of those tokens were data the model copied from its own prompt. Output tokens are the slow part of a model call, and we were spending them on copying. The two tables don't line up exactly (91 rows took less time than 74), so row count isn't the whole story. Both still sit about ten times above the one-card output.
+
+To find this in your own agent, log each model call's duration next to its output token count and sort by duration. When the slowest calls are also the ones with the most output, the model is typing. When output is small and the time is still long, it is thinking or waiting on something else.
+
+Step through one table request in each engine:
+
+<div class="scrubber" data-scrubber markdown="0">
+  <div class="scrubber-stage">
+    <div class="scrubber-step">
+      <span class="scrubber-time">Old · plan call</span>
+      <div class="scrubber-caption">A fixed planning call runs before every generation, whatever the request.</div>
+      <pre class="scrubber-item">call 1: plan → {"type": "table", "fields": [TERRITORY, NET_SALES, …]}   10–14 s</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Old · generate call</span>
+      <div class="scrubber-caption">The model writes the whole payload. Every one of the 74 rows passes through its output, one token at a time.</div>
+      <pre class="scrubber-item">call 2: {"rows": [["North-01", 412300, …], ["North-02", 398100, …], … 74 rows]}
+≈ 8,800 output tokens at ≈ 120 tokens/s   <span class="bad">73 s, spent copying</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">Old · insight call</span>
+      <div class="scrubber-caption">A third call writes one sentence about the chart.</div>
+      <pre class="scrubber-item">call 3: "Sales fell 12% after June, led by the north."   4–9 s
+total: three calls, about 90 s for one table   <span class="bad">✗</span></pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">New · decide in the loop</span>
+      <div class="scrubber-caption">There is no separate plan call. The chart agent reads the request in its own loop and sees the user wants the rows themselves, not a chart.</div>
+      <pre class="scrubber-item">agent: "a table of every territory" → table card, no chart</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">New · one short tool call</span>
+      <div class="scrubber-caption">The model passes settings, not rows. Code builds the card and binds the stored table by reference, so the output is the same size for 10 rows or 10,000.</div>
+      <pre class="scrubber-item">save_table_card(
+  ref="t4.1",
+  sort_by="NET_SALES", descending=true,
+  money=["NET_SALES"], currency="EUR")
+<span class="ok">← about 40 output tokens</span>
+code: bind t4.1 → build the card → commit with an id and version</pre>
+    </div>
+    <div class="scrubber-step">
+      <span class="scrubber-time">New · in the browser</span>
+      <div class="scrubber-caption">The card draws 200 rows a page. All rows still travel to the browser, so sort and filter see the whole table.</div>
+      <pre class="scrubber-item">rows bound when served   sort: NET_SALES desc   page 1 of 1   <span class="ok">← no row passed through the model's output</span></pre>
+    </div>
+  </div>
+</div>
+
+**The choice.** Take the model out of every step that is copying, and out of every call that has no decision in it. Eight changes, each removing one slow part:
+
+| # | Change | What it removes |
+| --- | --- | --- |
+| 1 | The model writes chart *code* that reads rows by reference (`ctx.tables["t1.2"].rows`). Code binds the rows when the card is opened. | Rows in the model's output, for every chart |
+| 2 | `save_table_card`: a table card built entirely in code from settings | The model writing anything at all for a table |
+| 3 | The insight is a slot in the same body the model writes | The separate insight call |
+| 4 | The agent plans inside its own loop; saving nothing is a valid result | The fixed planning call |
+| 5 | A table over the prompt budget reaches the model as a profile | Rows in the model's *input* |
+| 6 | Edits that keep their tables run on a mid-tier model | Top-tier time on small patches |
+| 7 | A turn-level deadline, a call cap and no silent retries | Turns that hang on a slow call |
+| 8 | A repeated identical save returns the earlier card | Checks and renders run twice |
+
+A few of these need more than one line.
+
+**Fix 1 keeps the model from typing numbers anyway.** The `numbers_bound` check refuses any figure in the chart text, the script's strings or the drawn chart unless it is a cell of the bound rows, a whole-column aggregate (total, mean, share, first-to-last change), a value the script computed and wrapped with `Chart.fact(label, value)`, a year, or a small count. A fact whose value also appears as a literal in the script is refused: compute, never type. A figure stated only in text, such as a target in an attached plan, goes through `run_python(inputs=[])` into a one-row table with a `SOURCE` column first ([target versus actual](#target-versus-actual)).
+
+**Fix 2 is settings in, a card out.** The model passes only arguments. The tool checks them, binds the stored table, and writes a fixed body with each setting as a `data-` attribute. That body goes through the same parse, assembly and commit as model-written code, so a table card gets a chart id, a version and a place in the answer like any chart. Its docstring sets the rule: *no row passes through a prompt, whatever the table's size.*
+
+| Argument | What it does | Checked by the tool |
+| --- | --- | --- |
+| `ref` | The stored table, such as `"t1.1"` | Must be a listed table |
+| `replaces` | A target table card to update in place | Must be a target of this turn, or a card saved earlier this turn |
+| `columns` | Columns to show, in order, only when the user named them | Each must exist |
+| `sort_by`, `descending` | The *first* sort, only when the user asked for an order | Column must exist |
+| `money`, `currency`, `percent`, `decimals` | Formatting for columns the user or source named | Columns exist; currency is three capitals; decimals 0–6 |
+| `bars` | In-cell bars on measure columns (on by default) | Nothing to check |
+
+A bad argument returns `ok: false` with the reason, such as the table's real column names, and nothing is saved. The card also serves as the **fallback**: when `save_chart` fails its checks twice, the second save stores a table card with a footnote saying why, so the user still gets every row, built in code.
+
+**Fix 5 bounds the input, not only the output.** A table over the prompt budget is shown as its row count, each column's type, min, max, distinct count and top values over all rows, and its first and last 20 rows. The model summarises it with `run_python` (a total per region and month, a top 20 with the rest as "Other") and charts that. A check refuses any `save_chart` that binds the profiled table itself.
+
+**Fix 7 puts a deadline on the turn.** A deadline middleware stops the run before the next model call once the turn's chart deadline has passed, and gives each call the time left as its request timeout. A hung call ends at the deadline as an error and is not retried. A cap of 40 model calls bounds the loop, and the chart model is built with `max_retries=0`, so a failed call can't quietly double its time.
+
+**Fix 8 makes saves idempotent.** When the model saves a chart identical to one already saved this turn (same code, same tables), the tool returns the earlier card with `same_as_earlier_save: true` and skips the checks and the browser render.
+
+**What it costs.** The model no longer sees the numbers it charts, so it designs from column names, a profile or a page it asked for. A chart that needs a reading of the data costs a `read_result_rows` or `run_python` call first. Large tables still cost the *browser*: each drawn row is about 70 KB of page, and drawing all of one table's rows, about 460,000, froze Chrome at about 10 GB. That is why the card draws 200 rows a page and keeps copy-out (CSV, TSV, Markdown) to 10,000 rows. And the faster path is fast only if the model takes it: a model that writes a long D3 script for a table the user only wanted to read is back to slow. No score watches for that yet, which is why re-measuring is still open.
+
+**Principle · Explain the Number.** "The chart agent is slow" was a complaint. "Generate time follows output size, and the output was copied rows" was a diagnosis, and it pointed at the fix. Model calls generate output one token at a time while they read input in parallel, so output is where the time goes. The new engine's time hasn't been measured yet, so the claim that the fix worked still waits on that number.
 
 ## What changed between design and build
 
@@ -411,6 +517,7 @@ When a refresh goes wrong, the path is: find the one `chart_refresh` log line (`
 - **Refresh scores and LLM judges.** Designed, not built.
 - **Chat deletion.** Confirm the delete route removes the folder prefix.
 - **Latency budget.** p50/p95 for a 4-chart turn on a replay.
+- **Re-measure the slow table turn.** The 65–73 s timings came from the old engine. Run the 74-row and 91-row table requests on the new one and record wall time, plus the tool and output tokens of each model call. If a new trace is still slow, check which tool each chart model call used and how many output tokens it produced. The likely cause is `save_chart` with a long script for a table the user only wanted to read, where `save_table_card` takes one short call.
 
 Settled since the design: the sandbox reads and writes parquet as raw bytes (measured: two 200,000-row tables joined into a 4 MB output in about 12 s, one run); a pin follows a chart's newest version and never moves back; charts draw their own filter dropdowns, and old pinned cards stay on the old renderer.
 
@@ -424,12 +531,15 @@ Settled since the design: the sandbox reads and writes parquet as raw bytes (mea
 - Does refresh run with no LLM call when code can prove nothing needs rewriting?
 - Does any irreversible state (a frozen pin) follow only from a permanent cause?
 - Is refresh atomic: nothing saved unless every query and script succeeded?
+- Does any model call spend its output tokens copying data that code already holds?
+- Does every turn have a deadline, a call cap and no silent retries?
 - Has someone walked one real trace through every file it produced?
 
 ---
 
 !!! check "You should now understand"
     - Why the build routes the same agent to different models by job, and why each choice needs a measurement
+    - Why the old engine's time grew with the number of rows, and how passing rows by reference removed it
     - Why content-addressed file names make change detection and rebinding cheap
     - Why the build stores rows twice, and when duplication beats migration
     - Why scores are code-only and observe-only, with idempotent ids
