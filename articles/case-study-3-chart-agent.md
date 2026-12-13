@@ -365,7 +365,7 @@ Calling `make_charts` first inverts the dependency. The writer is told what was 
 
 ## Adversarial review: what three models proved
 
-Three different models were asked to break the first version of this design, against the current codebase, the proof-of-concept branch and the backend. Each finding below was reproduced by re-running the adversary's command, not taken on trust. This is [Capstone 2](capstone-2-when-the-score-passes.md)'s rule applied to a design document: a claim survives only if something re-runs it.
+Three different models were asked to break the first version of this design, against the current codebase, the proof-of-concept branch and the backend. Each finding below was reproduced by re-running the adversary's command, not taken on trust. A claim survives only if something re-runs it, the same bar [Bridge · Evaluating an agent](bridge-evaluation.md) sets for a score.
 
 | Proven problem | Fix in the target |
 | --- | --- |
@@ -406,7 +406,7 @@ The old pipeline had 32 written invariants. A redesign that silently drops one r
 | Persona filters become selectors. | Filters become controls inside the chart, built from the bound rows. | Work |
 | New fields on the streaming contract. | Add `chart_id`, `version`, `uses`, `url` to the contract and its test in the same PR. | Work |
 
-Tests move with the code. Tests that pinned the planner, the per-type shapes and selector casing are deleted with that code. Each kept invariant gets a **behaviour** test on `make_charts`, `save_chart` or `refresh_chart` (see [Capstone 2](capstone-2-when-the-score-passes.md) on testing behaviour, not implementation).
+Tests move with the code. Tests that pinned the planner, the per-type shapes and selector casing are deleted with that code. Each kept invariant gets a **behaviour** test on `make_charts`, `save_chart` or `refresh_chart`.
 
 ## Still open
 
