@@ -146,7 +146,7 @@ This is the Laziness Protocol again, applied to layers instead of choices. Do no
 
 **The first answer.** One `run` record with one UUID, a few booleans (`approved`, `is_running`), and a state dict that each node reads and writes as it likes. That is the shape of most CRUD apps, and it is enough while every request starts from nothing.
 
-**What it broke.** Two bugs in this agent were shape bugs. First, LangGraph state keys default to `LastValue`, which keeps the old value when a turn does not write the key. A route that wrote only `messages` left last turn's `raw_question` in place, and a question about France got an answer about Germany. Second, a crashed worker's replacement re-emitted progress events. The reader deduplicated on the sequence number `seq`, which takes new values on replay, so every section appeared twice. One UUID could not say "this is the same event as before", because the replay was a new attempt at the same work.
+**What it broke.** Two bugs in this agent were shape bugs. First, LangGraph state keys default to `LastValue`, which keeps the old value when a turn does not write the key. Nothing stopped a route from writing only `messages`, which would leave last turn's `raw_question` in place and answer a question about France with a report about Germany. Second, a crashed worker's replacement re-emitted progress events. The reader deduplicated on the sequence number `seq`, which takes new values on replay, so every section appeared twice. One UUID could not say "this is the same event as before", because the replay was a new attempt at the same work.
 
 **The decision.** List the nouns, and give each one its own identity and a stated behavior on replay:
 
