@@ -4,7 +4,9 @@
 
 The agent drafts a research plan, waits for a human to approve it, then runs that plan for up to forty minutes and writes a sourced report. It is built on LangGraph and Deep Agents, with DynamoDB for state and SQS for the work queue, but most of the lessons carry over to any stack.
 
-Most of those mistakes were small. A default we injected kept overriding a country the user had already chosen. A lock release deleted a newer request's lock. A save placed one line after the last streamed frame never finished. Each was a design decision we did not know we were making, so we made it by default.
+Most of those mistakes were small. A user's reset to "no entities" was saved as "nothing was set". A default we injected kept overriding a country the user had already chosen. A save placed one line after the last streamed frame could be cancelled by the browser. A lock release deleted a newer request's lock. Each was a design decision we did not know we were making, so we made it by default.
+
+The series takes them in the order you face them when you design an agent: its state, then what enters the prompt, then who owns the work, then what concurrent runs share.
 
 Each step page takes one of those decisions. It starts from what went wrong, lays out the options, says what we chose and what it cost, and names the technique in the words the rest of the field uses. Where a known framework solves the same problem, the page compares our choice with it.
 

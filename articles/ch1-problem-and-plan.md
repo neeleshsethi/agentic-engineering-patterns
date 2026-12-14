@@ -1,32 +1,108 @@
 ---
-summary: "Who this series is for, the mistakes it teaches from, the agent we built, and the build order."
+summary: "Who this series is for, the four design decisions we made by default and what each one broke, in the order you face them, then the agent we built and the build order."
 ---
 
 # Chapter 1 · Problem, design, and implementation plan
 
 > **Read first if new to you:** Primers 3 to 9 in [Before you start](before-you-start.md).
 
+A user's account default was Australia. They asked for a brand's sales without naming a country, so the agent's draft plan used the default. They changed the plan to Germany and approved it. The report came back about Australia. Nothing errored. While the plan ran, our middleware added the user's defaults to every model call, the change to Germany reached the model only as tool results, and nothing in the design said that a choice the user had already made outranks a default the system adds.
+
 This series is for engineers designing an agent that real users will depend on. It teaches from the architecture mistakes we made building one.
 
-Most of those mistakes were not exotic. Each was a design decision we did not know we were making, so we made it by default:
+Most of those mistakes were not exotic. Each was a design decision we did not know we were making, so we made it by default. The country bug was the decision "what outranks what in the prompt".
 
-| What went wrong | The decision we made by default | Where it is taught |
-| --- | --- | --- |
-| A default we injected kept overriding a country the user had already chosen | Where context enters the prompt, and what outranks it | [Step 2](step-2-context-injection.md) |
-| An explicit reset to "no entities" read back as "nothing was set" | How state tells "empty" apart from "absent" | [Step 1](step-1-state-and-checkpoints.md) |
-| The turn's save was cancelled whenever the browser closed the stream | Which code owns work that must finish | [Step 5](step-5-streaming-and-background-work.md) |
-| A finished run deleted a newer request's lock | Whether every write to a lock proves ownership | [Step 6](step-6-distributed-locks.md) |
+## Design in the order you face the decisions
 
-[Capstone 1](capstone-1-nine-silent-failures.md) tells these four and five more in full.
+Make these decisions in the order one turn's data flows through the agent:
 
-Here is the third one in a few sentences, because it shows the shape of most of them. A run finished, and the server streamed a final `end` frame to the browser and then saved the turn:
+1. **Shape the state.** Before any logic, list what the agent keeps between calls and what each value can mean, including "empty" and "missing".
+2. **Draw the boundaries.** Decide where outside input enters the prompt, the user's own defaults included, and which source wins when two disagree.
+3. **Give every piece of work an owner.** Decide which code is responsible for saving the result, and make sure nothing else can cancel it.
+4. **Settle what runs share.** When two runs can touch the same record, decide how each write proves it still has the right to make it.
+
+Each answer feeds the next. The context a turn injects is read from the state the last turn saved, so if state can't say "the user cleared this", no rule at the boundary can stop a stale value going in. And once you move work out of the request that started it, so that a closed browser can't cancel it, that work can also run longer than the lock it holds, which is where decision 4 starts. [Chapter 2](ch2-designing-a-deep-agent.md) asks these questions and more, one at a time.
+
+Here is the map of the mistakes this series teaches from, in that order. Each row is a question you will face, the answer we gave without noticing, and what it broke. All four were caught in review before release, and none of them threw an error.
+
+| # | Design question | The default we fell into | What broke | Where it is taught |
+| --- | --- | --- | --- | --- |
+| 1 | How does state tell "empty" apart from "absent"? | Save with `x or None`, skip writes of `None`, and scan back for the newest non-empty value | An explicit reset to "no entities" read back as "nothing was set" | [Step 1](step-1-state-and-checkpoints.md) |
+| 2 | Where does context enter the prompt, and what outranks it? | Inject the account's defaults on every call, with no rule for which source wins | A default we injected kept overriding a country the user had already chosen | [Step 2](step-2-context-injection.md), [Step 8](step-8-orchestrator-prompt.md#the-case-that-has-to-be-both) |
+| 3 | Which code owns work that must finish? | Save the turn inside the streaming response, after its last frame | The turn's save was cancelled when the browser closed the stream first | [Step 5](step-5-streaming-and-background-work.md) |
+| 4 | When two runs share a lock, does every write prove ownership? | Release the lock with a plain delete | A finished run deleted a newer request's lock | [Step 6](step-6-distributed-locks.md) |
+
+The steps follow the same order, with planning, approval and identifiers (Steps 3 and 4) between the second and third decisions. [Capstone 1](capstone-1-nine-silent-failures.md) tells these four and five more in full.
+
+### 1 · Shape the state
+
+After each turn, the agent saved the user's resolved entities (country, brand, time period) on the message record, and the next turn scanned back through history for the newest record that had them. When a user cleared their entities, three convenient lines lost the reset: `x or None` turned `[]` into `None`, the save skipped the `None`, and the backward scan skipped the empty turn and found an older value. The fix kept session state in a store that is overwritten directly, so `[]` and `None` stay two different answers.
+
+??? tip "New to this? Empty versus missing"
+    **Empty** means a value was set and holds nothing, such as `[]` after the user clears a filter. **Missing** means nobody set a value at all. They call for different actions: empty must overwrite what was there, missing must leave it alone. The shortcut `x or None` turns empty into missing, because an empty list counts as false.
+
+    === "Python"
+
+        ```python
+        saved = {"countries": ["Germany"]}
+
+        def save_shortcut(update):
+            value = update.get("countries") or None     # [] becomes None
+            if value is not None:
+                saved["countries"] = value
+
+        def save_kept_apart(update):
+            if "countries" in update:                    # [] is a real answer
+                saved["countries"] = update["countries"]
+
+        save_shortcut({"countries": []})
+        print(saved)
+        save_kept_apart({"countries": []})
+        print(saved)
+        ```
+
+        This prints `{'countries': ['Germany']}` and then `{'countries': []}`. The shortcut lost the reset.
+
+    === "JavaScript"
+
+        ```javascript
+        const saved = { countries: ["Germany"] };
+
+        function saveShortcut(update) {
+          const value = update.countries?.length ? update.countries : null;   // [] becomes null
+          if (value !== null) saved.countries = value;
+        }
+
+        function saveKeptApart(update) {
+          if ("countries" in update) saved.countries = update.countries;      // [] is a real answer
+        }
+
+        saveShortcut({ countries: [] });
+        console.log(saved);
+        saveKeptApart({ countries: [] });
+        console.log(saved);
+        ```
+
+        This prints `{ countries: [ 'Germany' ] }` and then `{ countries: [] }`. In JavaScript an empty array counts as true, so the shortcut has to check the length; the trap is the same.
+
+### 2 · Draw the boundaries
+
+The context the system adds to a call is outside input, like the user's message, and the two can disagree. That is the country bug from the top of this page. We decided where the defaults entered the prompt and never decided what outranks them. The obvious code fix, stop injecting once the plan is locked, would have broken the next turn: the plan key keeps last turn's locked plan, so a new planning call would read "locked" and lose the defaults it needs. That is decision 1 coming back. The shipped fix is text: the context block's own label says that a locked plan's entities win over its defaults, so the model reads the rule right beside the approval. A plan-time version of the same gap, where a default sometimes beat the country typed in the same message, is fixed by a priority rule in the prompt. Both stayed in the prompt, because deciding which entity in a conversation overrides a default is a reading of language.
+
+### 3 · Give every piece of work an owner
+
+A run finished, and the server streamed a final `end` frame to the browser and then saved the turn:
 
 ```python
 yield end_event
 await save_to_database(...)
 ```
 
-Our frontend closes the stream the moment it sees `end`, which is correct client behaviour. The server framework cancels the response when the client leaves, so the save was cancelled too. The user saw the whole answer, the request returned `200 OK`, and the turn was missing from history. The fix was to start the save as its own task before sending `end`. The general lesson is that any write placed after a stream's last frame runs only as long as the client allows, so work that must finish has to start before that frame.
+Our frontend closes the stream the moment it sees `end`, which is correct client behaviour. The server framework cancels the response when the client leaves, so the save was cancelled too. The user saw the whole answer, the request returned `200 OK`, and the turn was missing from history. The response owned the save, and the browser decided when the response ended. The fix was to start the save as its own task before sending `end`. Any write placed after a stream's last frame runs only as long as the client allows, so work that must finish has to start before that frame.
+
+### 4 · Settle what runs share
+
+Before resuming a run, a request takes a lock on the conversation, which we call the claim. The claim expires after 30 minutes (its lease), so a run that dies can't hold the conversation forever. When a run finished, it released the claim with a plain delete. A run that outlived its lease had already lost the claim without knowing it, and a second request could take it and start its own run. When the first run finished, its delete removed the second request's claim, leaving the conversation unlocked while the second run was still going. The fix was one condition on the delete, so the database refuses it unless the claim is still the caller's.
 
 ## The agent we built
 
@@ -61,7 +137,9 @@ Step 8      Orchestrator prompt (8a to 8e: reactive mode, clarifications,
 Capstone 1  Nine silent failures
 Bridge      Evaluation
 Capstone 2  What the model sees, and what it may do
-Case studies 1 to 4: file uploads, files across turns, the chart agent
+Capstone 3  Pull, don't push: an agent that holds big data
+Case studies 1 to 6: file uploads, files across turns, the chart agent,
+            steering a running answer, exporting an answer
 ```
 
 The order is chosen so each step has what it needs. Identifiers, locks and prompt design each make more sense after you have seen, in turn, a plan pause and resume, a browser double-click approval, and code take ownership of the boundaries.
@@ -133,6 +211,7 @@ Chapters 2 and 3 use these words before the steps that teach them. One sentence 
 
 !!! check "You should now understand"
     - Why most of our mistakes were decisions made by default
+    - The order to make the four decisions in: state, boundaries, ownership of work, what runs share
     - What a deep agent is, and why its decisions stay hidden in the tutorial loop
     - The design decisions that shape the implementation
     - The step-by-step build plan for the rest of the chapters
