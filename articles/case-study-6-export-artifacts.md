@@ -281,3 +281,5 @@ Build the prototype as the checkpointed export graph, so it carries into product
 
     ??? success "Answer"
         The user would see it later. A tool call means the chat model writes the whole deck inside its own turn, retyping the answer it just wrote, and with self-review that is minutes of the chat blocked. The answer streams first and the export arrives as a card when it's ready, so the user reads the answer while the deck builds. The tool call also loses durability: a deploy mid-export kills it, where the checkpointed job resumes. Offer what the PM actually wants instead: an "Open as report" card that appears automatically, plus progress events the user can watch.
+
+*Next: [Case study 7 · The refresh spec: a decision saved today, read next quarter](case-study-7-saving-the-refresh-spec.md) follows one small saved decision through five mistakes, and how to design any value you decide once and read for months.*

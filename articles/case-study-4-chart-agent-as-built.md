@@ -290,6 +290,9 @@ Not built yet, and said so: two sampled LLM judges (reuse scope, visual quality)
 
 ## Refresh, as built
 
+!!! note "The save has changed since"
+    This section and the manifest fields [below](#one-real-turn-field-by-field) show the refresh spec as it was first built: a `refresh` field on each table, set once at save time by rules. The spec is still there, but the way it is saved has since changed so that more refreshes succeed. [Case study 7](case-study-7-saving-the-refresh-spec.md) covers what changed.
+
 Refresh is plain code with two exceptions: an LLM may rewrite fixed dates in a query, and the chart agent runs only when a refreshed table comes back with different columns.
 
 ### LLM or code, step by step
