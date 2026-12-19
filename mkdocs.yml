@@ -87,6 +87,7 @@ nav:
       - case-study-4-chart-agent-as-built.md
       - case-study-5-send-now.md
       - case-study-6-export-artifacts.md
+      - case-study-7-saving-the-refresh-spec.md
   - Appendix (optional):
       - glossary.md
       - "Interactive lessons": lessons/index.html
