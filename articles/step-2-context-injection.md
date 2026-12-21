@@ -62,6 +62,7 @@ The orchestrator never sends the raw message list to the model. A chain of `wrap
 |---|---|---|---|
 | System / orchestrator prompt | the base prompt | static | The model plans under the wrong rules. See [Step 8](step-8-orchestrator-prompt.md). |
 | Source cards / catalog | inside the system prompt | static | A step goes to the wrong source, or tries an out-of-scope question. See [Step 8b](step-8b-clarifications.md). |
+| Source metadata for the country or brand (added in the redesign) | a lookup before planning; how it enters the prompt is not covered here | the question being planned | A plan names a source that lacks the data or the grain. See [Step 8](step-8-orchestrator-prompt.md#source-metadata). |
 | `[User context]` | `UserContextMiddleware` | rebuilt every call | A correct default outranks a live correction (this page's opening bug). |
 | `[held data]` manifest | `DataManifestMiddleware` | rebuilt every call | Inject rows instead of pointers and you bury the conversation. See [Step 8d](step-8d-carryover-and-data-manifest.md). |
 | Conversation messages | graph state (`messages`) | saved | Context attached to a summary instead of the user's message. See below. |

@@ -43,6 +43,8 @@ Clarification:
 
 The user approves the assumption or refines the plan. A separate question round would add a second interrupt and a second HTTP request.
 
+Since the redesign, the planner reads which sources hold the data, and at what grain, before it writes the plan ([Step 8](step-8-orchestrator-prompt.md#source-metadata)). An assumption about grain then comes from that table instead of a guess, and "available sources" means the ones it lists for that country or brand. A source can still ask back in the middle of research ("in-store or online?"), because the table covers only source and grain.
+
 The fourth row is the only case where the agent stops for a question on its own. That question must come before `write_todos`, because a plan that still holds an unknown asks the human to approve something they cannot judge.
 
 **Principle · Never Block on the Human.** Proceed on reversible work, present the result, and save confirmation for actions that cannot be undone. A wrong assumption on the plan card costs the user one refinement, so the agent proceeds and shows it. A missing entity with no safe default would send paid research the wrong way, so that one gets a question.
