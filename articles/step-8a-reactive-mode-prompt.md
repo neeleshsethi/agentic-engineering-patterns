@@ -24,7 +24,7 @@ Reactive mode is a one-pass router. It has no plan, no approval pause and no lon
 decide whether to call a data source, call it at most once, answer
 ```
 
-The one-call limit is on the data-source tool. File tools such as `read_attachment` and `run_python` can loop, so reactive mode caps a turn at 30 model calls, against 60 in deep mode. [Chapter 2](ch2-designing-a-deep-agent.md#do-you-need-a-deep-agent) explains why the agent has two modes at all. Most questions need no plan, so they get none.
+The one-call limit is on the data-source tool. File tools such as `read_attachment` and `run_python` can loop, so reactive mode caps a turn at 30 model calls, against 60 in deep mode. [Chapter 2](ch2-designing-a-deep-agent.md#do-you-need-a-deep-agent) explains why the agent has two modes at all, and how a decision model picks one for each new question. Most questions need no plan, so they get none.
 
 The agent was later redesigned around pulling context instead of pushing it: each turn starts from a cleared transcript, big results go to files, held tables are read by reference, and most middlewares were deleted. [Capstone 3](capstone-3-pull-dont-push.md) covers that redesign. Where this page and Capstone 3 differ, Capstone 3 is current.
 

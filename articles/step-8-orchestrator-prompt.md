@@ -106,6 +106,25 @@ Right order
 
 Only the prompt can set the order of the model's reasoning. Code could still check the result, though ours does not. `submit_plan` receives both the resolved entities and each step's `[source:]` tag, so it could refuse a plan that routes a country to a source that does not cover it.
 
+### Tell the planner what the sources hold { #source-metadata }
+
+Routing by coverage only works if the planner knows what each source covers. In the first design it learned that from source cards in the system prompt, the same text for every question. So it wrote plans without knowing what the sales and ROI sources actually held for this country or brand: which of them had the data, and at what grain, such as territory level. A doubt about source or grain could only be a guess stated on the plan card ([Step 8b](step-8b-clarifications.md#when-the-agent-asks)), or come later, when a source asked back in the middle of research.
+
+The redesign looks it up first. Before the sales or ROI source is called, one call reads a metadata table for the country or brand. It returns the sources that can answer and the grain each one has. The planner gets that before it writes the plan, so each step can name a source that has the data, and a question about source or grain can be asked before the user approves anything.
+
+```text
+Question: "Sales for BRAND_C in CANADA by territory"      (an illustration)
+
+Planning from the source cards alone
+  step 1: [source: SOURCE_A] sales by territory    ← nothing says SOURCE_A has territory data here
+
+Metadata first
+  metadata(CANADA, BRAND_C): SOURCE_A national only · SOURCE_B territory
+  step 1: [source: SOURCE_B] sales by territory
+```
+
+This is the order rule above, applied to sources: resolve the entities, look up what the sources hold for them, then route. It also makes the `submit_plan` check above cheap to build, since the lookup already names which sources may serve the plan. The cost is one more call before every plan, and a table that has to stay current. A stale row fails quietly: if it says a source lacks territory data that it now has, no plan routes there, so no ask-back ever shows the gap.
+
 ### Say which input wins { #the-priority-stack }
 
 > Entities named explicitly in the question always win over defaults.
